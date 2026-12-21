@@ -1,9 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
+<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src-attr 'none'; object-src 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>平面分析底座 v1.0 · 摆一摆就出图</title>
+<title>平面分析工作室 · 我的项目</title>
 <style>
 :root{--line:#e5e6eb;--ink:#1d2129;--sub:#86909c;--bg:#f6f7f9;--brand:#2f6bff;--warn:#ff3b30;--ok:#00b42a}
 *{box-sizing:border-box}
@@ -179,11 +179,41 @@ body:not([data-phase="4"]) .demoActions{display:none}
 #productEditor .dimensions [hidden]{display:none}
 </style>
 </head>
-<body>
+<body><style>
+#desk{position:fixed;inset:0;z-index:200;background:#f5f7f6;color:#183832;overflow:auto;padding:clamp(24px,6vw,86px) max(6vw,calc((100vw - 1150px)/2));font-size:14px}
+#desk h1{font-size:clamp(28px,4vw,44px);margin:14px 0 25px;letter-spacing:-1px}
+#desk h2{font-size:18px;margin:36px 0 16px}
+#desk small,#desk p{color:#607572;line-height:1.7}
+#desk .shelf{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(245px,100%),1fr));gap:20px}
+.tile{cursor:pointer;text-align:left;background:white;border:1px solid #dce6e2;border-radius:16px;padding:12px;color:inherit;min-width:0;font:inherit;overflow:hidden;transition:.18s}
+.tile:hover{transform:translateY(-3px);box-shadow:0 9px 22px #15352a12;border-color:#409584}
+.tile strong{display:block;font-size:16px;margin:14px 4px 3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile small{margin:4px}
+.tile svg{display:block;width:100%;height:150px;background:radial-gradient(#dae4df .9px,transparent 1px) 0 0/14px 14px #f7faf9;border-radius:9px}
+#desk button.main{background:#10665b;color:white;border:none;padding:13px 24px;font-size:16px;border-radius:12px}
+#workspaceTools header{flex-wrap:wrap;gap:5px}
+#projectName{width:100%;border:0;background:none;font-size:17px;text-align:left;font-weight:bold;color:#17483f;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#float{max-width:calc(100% - 10px);overflow:auto}
+#float button{flex-shrink:0}
+#desk[hidden]{display:none}
+</style>
+<dialog id="verifyWriter" style="border:none;border-radius:16px;padding:26px;max-width:min(430px,92vw);line-height:1.8">
+<form method="dialog" autocomplete="off"><b>GitHub 协作者验证</b><p>请输入仅限 floor-plan-studio 仓库、具有 Contents 读写权限的访问令牌。令牌仅发给 GitHub，用完即清除。</p>
+<input type="password" id="writerKey" autocomplete="off" aria-label="GitHub 访问令牌" style="width:100%;padding:10px;margin-bottom:16px" required>
+<button class="btn main" value="ok">确认发布</button> <button class="btn" value="cancel" formnovalidate>取消</button></form></dialog>
+<section id="desk">
+<b style="letter-spacing:2px;color:#10665b">▦　平面分析工作室</b>
+<h1>我的项目</h1>
+<button class="btn main" id="createPlan">＋ 新建项目</button>　<button class="btn" id="importPlan">导入 JSON</button>
+<h2>本机项目</h2><div class="shelf" id="mine"></div>
+<h2>共享项目　<button class="btn sm" id="syncPlans">刷新</button></h2>
+<p id="syncState" role="status"></p><div class="shelf" id="shared"></div>
+<p>打开共享图纸时会创建本机副本。协作者可在编辑器中发布或更新公开版本。</p>
+</section>
 
 <main>
   <aside id="workspaceTools">
-    <header><span class="brand">平面分析底座 v1.0</span><button class="btn ghost sm" id="btnUndo">撤销</button></header>
+    <header><button id="projectName" title="点击改名"></button><button class="btn" id="homePlans">‹ 首页</button><button class="btn" id="newPlan">新建</button><button class="btn" id="savePlan">保存</button><button class="btn" id="publishPlan">发布</button><button class="btn ghost sm" id="btnUndo">撤销</button><small id="saveState" role="status"></small></header>
     <nav id="steps" role="tablist" aria-label="工作步骤">
   <button class="step" data-step="1"><i>1</i>放底图</button>
   <button class="step" data-step="2"><i>2</i>对尺寸</button>
@@ -1047,12 +1077,152 @@ if (typeof window !== 'undefined') window.Core = Core;
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   // ---------- 存取 ----------
-  function save() {
-    try { localStorage.setItem(LS_PROJECT, JSON.stringify(model)); }
-    catch (e) {
-      try { const m = JSON.parse(JSON.stringify(model)); m.img = null; localStorage.setItem(LS_PROJECT, JSON.stringify(m)); } catch (_) { }
+  let db,active=null,revision=0,loadingShelf=false;
+  const desk=$('desk'), state=$('saveState'), uuid=()=>crypto.randomUUID();
+  function records(method,arg){
+    return new Promise((resolve,reject)=>{
+      const tx=db.transaction('plans',method==='put'?'readwrite':'readonly');
+      const store=tx.objectStore('plans'),req=method==='getAll'?store.getAll():store[method](arg);
+      tx.oncomplete=()=>resolve(req.result);
+      tx.onabort=()=>reject(tx.error);
+    });
+  }
+  async function save(){
+    if(!active)return true;
+    const seq=++revision;
+    active.time=Date.now();
+    state.textContent='正在保存…';
+    try{
+      await records('put',{...active,model});
+      if(seq===revision)state.textContent='本机已保存';
+      return true;
+    }catch{
+      state.textContent='本机保存失败，请导出 JSON 备份';
+      return false;
     }
   }
+  function title(){
+    $('projectName').textContent=(model.name||'未命名项目')+'  ✎';
+    $('publishPlan').textContent=active?.remote?'更新共享':'发布';
+  }
+  function openPlan(row){
+    if(!db)return alert("数据库尚未就绪");
+    const {model:m,...meta}=row;
+    active=meta;model=Object.assign(newModel(),migrateModel(m));imgCache=model.img?.src||null;
+    history=[];drag=stroke=panning=held=roomDrag=null;
+    discardEntranceReview();discardObstacleDraft();resetBrush();hideFloat();
+    ui.issues=[];ui.narrow=null;ui.pen={pts:[],hover:null};
+    desk.hidden=true;title();setStep(model.boundary.length?4:1);fit();render();save();
+  }
+  function pending(){
+    return (held||ui.obstacleDraft||ui.entranceDraft||wand.strokes.length||ui.pen.pts.length)&&!confirm('尚未确认的预览不会保存。放弃预览并继续？');
+  }
+  async function createPlan(){
+    const name=prompt('项目名称','未命名项目');
+    if($('publishPlan').disabled||!name?.trim()||pending()||!await save())return;
+    openPlan({id:uuid(),model:{...newModel(),name:name.trim().slice(0,80)}});
+  }
+  function card(row,cloud=false){
+    const m=row.model,button=document.createElement('button');
+    button.className='tile';
+    let drawing='';
+    if(m.boundary.length){
+      const b=C.bboxOf(m.boundary),w=b.x1-b.x0,h=b.y1-b.y0;
+      drawing='<svg viewBox="'+[b.x0-2,b.y0-2,w+4,h+4].join(' ')+'">'+
+      [ {cells:m.boundary,color:'#fff2cc'},...m.blocks,{cells:m.obstacles||[],color:'#536260'} ].filter(b=>b.cells.length).map(b=>'<path stroke="#30544c" stroke-width=".4" fill="'+esc(b.color)+'" d="'+C.loopsToPath(C.outlineLoops(b.cells),1,0,'square')+'"/>').join('')+'</svg>';
+    }else drawing='<svg viewBox="0 0 240 150"><text x="120" y="80" text-anchor="middle" fill="#69827d">'+(m.img?'已放底图':'空白画布')+'</text></svg>';
+    button.innerHTML=drawing+'<strong>'+esc(m.name||'未命名项目')+'</strong><small>'+fmtArea(m.boundary)+' ㎡ · '+m.blocks.length+' 间 · '+new Date(row.time).toLocaleDateString()+'</small>';
+    button.onclick=()=>openPlan(cloud?{...structuredClone(row),id:uuid()}:row);
+    const wrap=document.createElement('div');wrap.style.minWidth='0';button.style.width='100%';wrap.append(button);
+    const copy=document.createElement('button');copy.className='btn ghost sm';copy.textContent='另存为副本';
+    copy.onclick=()=>{const name=prompt('副本名称',(m.name||'未命名项目')+' 副本');if(name?.trim())openPlan({id:uuid(),model:{...structuredClone(m),name:name.trim().slice(0,80)}});};
+    wrap.append(copy);$(cloud?'shared':'mine').append(wrap);
+  }
+  async function home(){
+    if($('publishPlan').disabled||pending()||!await save())return;
+    active=null;desk.hidden=false;$('mine').replaceChildren();
+    const rows=await records('getAll');
+    if(!rows.length)$('mine').textContent='新建项目后，图纸会自动保存在此浏览器。';
+    rows.sort((a,b)=>b.time-a.time).forEach(r=>card(r));syncPlans();
+  }
+  const endpoint='https://api.github.com/repos/lihongru-class/floor-plan-studio/contents/projects',branch='project-library';
+  const cache=new Map();
+  async function syncPlans(){
+    if(loadingShelf)return;
+    loadingShelf=true;
+    const info=$('syncState');info.textContent='正在同步…';
+    try{
+      const res=await fetch(endpoint+'?ref='+branch,{cache:'no-store'});
+      if(!res.ok)throw Error();
+      const files=(await res.json()).filter(f=>/^[a-f0-9-]{36}\.plan$/.test(f.name));
+      const rows=await Promise.allSettled(files.map(async f=>{
+        if(!cache.has(f.sha)){
+          const response=await fetch('https://api.github.com/repos/lihongru-class/floor-plan-studio/git/blobs/'+f.sha,{headers:{Accept:'application/vnd.github.raw+json'}});
+          if(!response.ok)throw Error();
+          const data=await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).json();
+          cache.set(f.sha,{model:data.model,time:data.time,remote:f.name.slice(0,-5),sha:f.sha});
+        }
+        return cache.get(f.sha);
+      }));
+      $('shared').replaceChildren();
+      const good=rows.filter(r=>r.status==='fulfilled').map(r=>r.value);
+      good.sort((a,b)=>b.time-a.time).forEach(r=>card(r,true));
+      info.textContent=good.length!==files.length?'部分项目同步失败，请稍后刷新':files.length?'已同步 · '+new Date().toLocaleTimeString():'还没有公开项目';
+    }catch{info.textContent='共享库暂时无法连接，请稍后刷新。本机项目仍可编辑。'}
+    finally{loadingShelf=false;}
+  }
+  async function publish(){
+    if(held||ui.entranceDraft||ui.obstacleDraft||wand.strokes.length||ui.pen.pts.length)return toast('请先确认或取消当前预览');
+    if($('publishPlan').disabled)return;
+    const row=active;
+    if(!await save()||row!==active)return;
+    if(!row||!confirm((row.remote?'更新共享原图':'公开发布此项目')+'？包括底图在内的全部项目内容将永久出现在公开 Git 历史中。'))return;
+    const dialog=$('verifyWriter'),field=$('writerKey');
+    dialog.returnValue='';dialog.showModal();
+    await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+    const token=dialog.returnValue==='ok'?field.value.trim():'';field.value='';
+    if(!token?.trim())return;
+    $('homePlans').disabled=$('newPlan').disabled=$('publishPlan').disabled=true;state.textContent='正在发布…';
+    try{
+      const remote=row.remote||uuid(),snapshot=JSON.stringify({time:Date.now(),model});
+      const bytes=new Uint8Array(await new Response(new Blob([snapshot]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+      let str='';
+      for(let i=0;i<bytes.length;i+=8192)str+=String.fromCharCode(...bytes.subarray(i,i+8192));
+      const res=await fetch(endpoint+'/'+remote+'.plan',{method:'PUT',headers:{Authorization:'Bearer '+token.trim(),'Content-Type':'application/json'},body:JSON.stringify({message:'Publish floor plan '+remote,branch,content:btoa(str),sha:row.sha})});
+      if(!res.ok)throw Error([409,422].includes(res.status)?'版本冲突，请从首页重新打开共享版。本机修改已保留。':'发布失败，请检查仓库写入权限或文件大小 ('+res.status+')');
+      row.remote=remote;row.sha=(await res.json()).content.sha;
+      title();await save();toast('已发布至共享项目');
+    }catch(e){state.textContent='未确认发布成功';alert(e.message);}
+    finally{$('homePlans').disabled=$('newPlan').disabled=$('publishPlan').disabled=false;}
+  }
+  $('homePlans').onclick=home;
+  $('createPlan').onclick=$('newPlan').onclick=createPlan;
+  $('savePlan').onclick=()=>save().then(ok=>ok&&toast('已保存到本机项目，预览需先确认'));
+  $('publishPlan').onclick=publish;
+  $('projectName').onclick=()=>{const v=prompt('项目名称',model.name);if(v?.trim()){model.name=v.trim().slice(0,80);title();save();render();}};
+  $('syncPlans').onclick=syncPlans;
+  $('importPlan').onclick=()=>$('fileJson').click();
+  window.addEventListener('pagehide',()=>save());
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)save();else if(!desk.hidden)syncPlans();});
+  setInterval(()=>{if(!document.hidden&&!desk.hidden)syncPlans();},180000);
+  async function initPlans(){
+    const req=indexedDB.open('floor-plan-studio',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('plans',{keyPath:'id'});
+    req.onerror=()=>{$('mine').textContent='无法打开本机数据库，请允许浏览器存储。';};
+    req.onsuccess=async()=>{
+      db=req.result;
+      if(localStorage.getItem(LS_PROJECT)&&!await records('get','legacy')){
+        model.name||='原有项目';await records('put',{id:'legacy',model,time:Date.now()});
+      }
+      await home();
+    };
+  }
+
+
+
+
+
+
   function load() {
     try {
       const m = JSON.parse(localStorage.getItem(LS_PROJECT) || 'null');
@@ -1157,7 +1327,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     if (model.img) {
       const im = model.img;
       const f = im.gray && im.invert ? 'fGrayInv' : im.gray ? 'fGray' : im.invert ? 'fInv' : '';
-      s += `<image href="${im.src}" x="${im.ox}" y="${im.oy}" width="${im.w * im.s}" height="${im.h * im.s}" opacity="${im.opacity}"${f ? ' filter="url(#' + f + ')"' : ''}/>`;
+      s += `<image href="${esc(im.src)}" x="${im.ox}" y="${im.oy}" width="${im.w * im.s}" height="${im.h * im.s}" opacity="${im.opacity}"${f ? ' filter="url(#' + f + ')"' : ''}/>`;
     }
     s += `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" fill="url(#pGrid)"/>`;
 
@@ -1165,16 +1335,16 @@ if (typeof window !== 'undefined') window.Core = Core;
     if (model.boundary.length) {
       // 场地边界永远走直线、直角，不跟着房间的圆角设置变
       const d = pathOfCells(model.boundary, 0, 'square');
-      s += `<path d="${d}" fill="${ui.step>=4&&model.blocks.length?'#fff1ac':'none'}" fill-opacity=".75" stroke="#e02020" stroke-width="${5 * u}" stroke-linejoin="miter"/>`;
+      s += `<path d="${d}" fill="${ui.step>=4&&model.blocks.length?'#fff1ac':'none'}" fill-opacity=".75" data-site="1" pointer-events="visibleStroke" stroke="${ui.siteFocus&&!opts.noSel?'#2563eb':'#e02020'}" stroke-width="${5 * u}" stroke-linejoin="miter"/>`;
     }
     // 房间
     const badBlocks = new Set();
     for (const it of ui.issues) if (it.blockId) badBlocks.add(it.blockId);
     for (const b of model.blocks) {
       if(!opts.noSel && held?.preview!==null && held?.s.r.id===b.id)continue;
-      const d = pathOfCells(b.cells, rad, model.corner.mode);
+      const d = pathOfCells(b.cells, b.rule?.corner?150:rad, b.rule?.corner||model.corner.mode);
       const bad = badBlocks.has(b.id);
-      s += `<path d="${d}" fill="${b.color}" stroke="${bad ? '#ff3b30' : '#1d2129'}" stroke-width="${3 * u}" stroke-linejoin="round"/>`;
+      s += `<path d="${d}" fill="${esc(b.color)}" stroke="${bad ? '#ff3b30' : '#1d2129'}" stroke-width="${3 * u}" stroke-linejoin="round"/>`;
     }
     // 柱子 / 障碍物
     if (model.obstacles.length && (opts.noSel || ui.step!==3 || ui.step3Mode!=='obstacle' || !ui.obstacleDraft)) {
@@ -1218,9 +1388,10 @@ if (typeof window !== 'undefined') window.Core = Core;
       if(!opts.noSel && held?.preview!==null && held?.s.r.id===b.id)continue;
       const bb = C.bboxOf(b.cells);
       const cx = (bb.x0 + bb.x1) / 2 * g, cy = (bb.y0 + bb.y1) / 2 * g;
-      const big = Math.min(bb.x1 - bb.x0, bb.y1 - bb.y0) * g > 34 * u;
-      s += `<text x="${cx}" y="${cy - 2 * u}" font-size="${13 * u}" fill="#1d2129" text-anchor="middle" font-weight="600" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif">${esc(b.name)}</text>`;
-      if (big) s += `<text x="${cx}" y="${cy + 14 * u}" font-size="${11.5 * u}" fill="#4e5969" text-anchor="middle" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif">${fmtArea(b.cells)}㎡</text>`;
+      const unit=Math.min(u,(bb.x1-bb.x0)*g/(Math.max(6,Array.from(b.name).length)*14),(bb.y1-bb.y0)*g/36);
+      const big = Math.min(bb.x1 - bb.x0, bb.y1 - bb.y0) * g > 34 * unit;
+      s += `<text x="${cx}" y="${cy - 2 * unit}" font-size="${13 * unit}" fill="#1d2129" text-anchor="middle" font-weight="600" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif">${esc(b.name)}</text>`;
+      s += `<text x="${cx}" y="${cy + 14 * unit}" font-size="${11.5 * unit}" fill="#4e5969" text-anchor="middle" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif">${fmtArea(b.cells)}㎡</text>`;
     }
     // 第 3 步 · 钢笔预览：点、连线、闭合虚线、实时面积
     if (ui.pen && !opts.noSel) {
@@ -1258,7 +1429,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     if (ui.selected && !opts.noSel) {
       const b = model.blocks.find(x => x.id === ui.selected);
       if (b) {
-        const d = pathOfCells(b.cells, rad, model.corner.mode);
+        const d = pathOfCells(b.cells, b.rule?.corner?150:rad, b.rule?.corner||model.corner.mode);
         s += `<path d="${d}" fill="none" stroke="#2f6bff" stroke-width="${2 * u}" stroke-dasharray="${6 * u} ${4 * u}"/>`;
       }
     }
@@ -1281,6 +1452,11 @@ if (typeof window !== 'undefined') window.Core = Core;
       if (p.length === 2) s += `<line x1="${p[0][0]}" y1="${p[0][1]}" x2="${p[1][0]}" y2="${p[1][1]}" stroke="#2f6bff" stroke-width="${3 / z}"/>`;
     }
     if(opts.noSel||ui.step===5||(ui.step===4&&held?.preview==null))s+=routeMarkup(installedLinks,z);
+    if(model.boundary.length){
+      const b=C.bboxOf(model.boundary),label=(model.name||'未命名项目')+' · '+fmtArea(model.boundary)+' ㎡';
+      const font=Math.min(17*u,box.w*.85/label.length);
+      s+='<text data-site="1" x="'+b.x0*g+'" y="'+(b.y0*g-12*u)+'" font-size="'+font+'" font-weight="700" fill="#163c37" stroke="white" stroke-width="'+3*u+'" paint-order="stroke">'+esc(label)+'</text>';
+    }
     return s;
   }
 
@@ -1328,7 +1504,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     held=null;roomDrag=null;ui.selected=null;
     document.body.dataset.phase=n;
     $('panel').scrollTop=0;
-    ui.step = n; ui.tool = 'paint'; ui.stamp = null; ui.calib = null; ui.ghost = null;
+    ui.directEdit=false;ui.siteFocus=false;ui.step = n; ui.tool = 'paint'; ui.stamp = null; ui.calib = null; ui.ghost = null;
     ui.pen = { pts: [], hover: null };
     resetBrush();
     if (n === 3) ui.step3Mode = model.img ? 'brush' : 'pen';
@@ -1415,7 +1591,7 @@ if (typeof window !== 'undefined') window.Core = Core;
           <button class="btn ${ui.addColumn?'on':''}" id="addColumn">补柱子</button>
           <button class="btn" id="removeStructure" ${selected?'':'disabled'}>删除选中框</button>
           <button class="btn ghost" id="cancelStructure">放弃本次修改</button>
-          <button class="btn main" id="acceptStructure" ${ui.scanning?'disabled':''}>确认障碍物，添加出入口</button></span>
+          <button class="btn main" id="acceptStructure" ${ui.scanning?'disabled':''}>${ui.directEdit?'完成编辑':'确认障碍物，添加出入口'}</button></span>
           <span class="grp note">${selected?`${selected.kind} · ${(bounds.x1-bounds.x0)*BASE} × ${(bounds.y1-bounds.y0)*BASE} mm`:(ui.scanSummary || `${ui.obstacleDraft?.length || 0} 个障碍物待校对`)}</span>`;
       } else if (entranceMode) {
         hint.textContent = '核对门洞候选。点选后沿边拖动，修改宽度或类型。误判可删除，漏检可点「补出入口」后沿边添加。';
@@ -1441,7 +1617,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       h='<button class="btn" id="bFit">适应窗口</button><button class="btn" id="bCheck">检查走道</button><button class="btn main" id="finishPlan">面积与出图</button>';
     } else if (s === 5) {
       h += `<span class="grp"><button class="btn main" id="bPng">导出图片</button><button class="btn" id="bSvg">导出矢量图</button></span>`;
-      h += `<span class="grp"><button class="btn" id="bSave">保存项目</button><button class="btn" id="bOpen">打开项目</button><button class="btn ghost" id="bNew">新建</button></span>`;
+      h += `<span class="grp"><button class="btn" id="bSave">导出 JSON</button><button class="btn" id="bOpen">打开项目</button><button class="btn ghost" id="bNew">新建</button></span>`;
     }
     if(s<=3){
       const title=['','导入平面底图','核对真实尺寸',ui.obstacleDraft?'校对障碍物':ui.entranceDraft?'校对出入口':'标出场地轮廓'][s];
@@ -1517,7 +1693,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       fn();
     };
     on('bPng',()=>exportPlan(exportPNG)); on('bSvg',()=>exportPlan(exportSVG)); on('bSave', exportJSON); on('bOpen', () => $('fileJson').click());
-    on('bNew', () => { if (!confirm('清空当前所有内容？')) return; snap(); model = newModel(); ui.selected = null; fit(); refresh(); });
+    on('bNew',createPlan);
     on('bColor', e => showPalette(e.clientX, e.clientY, c => { ui.paintColor = c; renderBar(); }));
     const opa = $('bOpa');
     if (opa) opa.oninput = () => { model.img.opacity = opa.value / 100; $('opaV').textContent = opa.value + '%'; render(); };
@@ -1631,7 +1807,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       return rangeLines(rect,key,1,5)+`<circle cx="${x}" cy="${y}" r="4" fill="${color}" stroke="white" stroke-width="1.8"/>`;
     };
     return `<svg viewBox="0 0 128 106" role="img" aria-label="宽 ${r.w}，深 ${r.h}，入口${faces[r.entry]}，出口${faces[r.exit]}">
-      <rect x="${rect.x}" y="${rect.y}" width="${w}" height="${h}" fill="${r.color}" stroke="#304842" stroke-width="1.4"/>
+      <rect x="${rect.x}" y="${rect.y}" width="${w}" height="${h}" fill="${esc(r.color)}" stroke="#304842" stroke-width="1.4"/>
       ${marker('entry','#13795b')}${marker('exit','#d05824')}</svg>
       <figcaption><span style="color:#13795b">● 入·${faces[r.entry]}</span><span style="color:#b04417">● 出·${faces[r.exit]}</span></figcaption>`;
   }
@@ -1935,7 +2111,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       <p>尺寸单位为毫米，精度 50 mm。横向为宽，纵向为深。绿点是入口，橙点是出口。选角后输入两个方向的允许距离，彩色线段上的位置均可连接。未接其他房间的出口默认通向公共区，即摆完房间后剩下的可用区域。入口选公共区也会标为末端。未贴合时自动规划 1.5 米宽通道。</p>
       <div id="roomRows">${editing.rooms.map((r,i)=>`<fieldset>
         <figure class="roomDiagram">${diagram(r)}</figure><section>
-        <div><input aria-label="色块" data-key="color" type="color" value="${r.color}">
+        <div><input aria-label="色块" data-key="color" type="color" value="${esc(r.color)}">
         <input data-key="name" aria-label="房间名" required maxlength="36" value="${esc(r.name)}">
         <button type="button" class="btn ghost" data-remove="${i}" ${editing.rooms.length===1?'disabled':''}>移除</button>
         ${sizeFields(r)}</div>
@@ -2190,7 +2366,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     if(held?.plans?.some(item=>item.blocked))return toast('无法留出 1.5 米通道，请移动或旋转房间');
     if(!held?.preview)return toast('请将房间中心放在绿色区域，检查边界、门洞、障碍物和连接方向');
     snap();model.blocks=model.blocks.filter(b=>b.id!==held.s.r.id);
-    model.blocks.push(materialize(held.s));held=null;refresh();
+    model.blocks.push(materialize(held.s));ui.selected=held.s.r.id;held=null;refresh();
   }
   function productOverlay(){
     if(ui.step!==4)return '';
@@ -2211,6 +2387,10 @@ if (typeof window !== 'undefined') window.Core = Core;
       html+=rangeLines(s,key,1,5/view.z/BASE)+`<circle cx="${x}" cy="${y}" r="${5/view.z/BASE}" fill="${key==='entry'?'#13795b':'#d05824'}"/>`;
     }
 
+    if(preview!==null){
+      const unit=Math.min(1/view.z,s.w*BASE/(Math.max(6,Array.from(s.r.name).length)*14),s.h*BASE/36);
+      html+='<text pointer-events="none" text-anchor="middle" font-weight="600" fill="#183832" font-size="'+13*unit/BASE+'" x="'+(s.x+s.w/2)+'" y="'+(s.y+s.h/2)+'">'+esc(s.r.name)+'<tspan x="'+(s.x+s.w/2)+'" dy="'+15*unit/BASE+'">'+(s.w*s.h*BASE*BASE/1e6).toFixed(1)+' ㎡</tspan></text>';
+    }
     if(preview!==null)html+=resizeHandles(s);
     return html+'</g>'+(held.plans?routeMarkup(held.plans,view.z):'');
   }
@@ -2225,7 +2405,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       ${p.rooms.map((r,i)=>{
         const current=list.find(s=>s.r.id===r.id);
         const connections=installedLinks.filter(item=>item.pair.some(([id])=>id===r.id));
-        return `<button class="roomPick ${held?.s.r.id===r.id?'chosen':''}" data-room="${i}"><i style="background:${r.color}"></i><span>${esc(r.name)}<small>${current?sizeLabel({...current.r,sizeMode:'fixed'}):sizeLabel(r)} · ${r.columns?'可覆柱':'避柱'}${current?.mirrored?' · 已镜像':''}</small></span>${current?(connections.length?(connections.some(c=>c.blocked||c.state==='待连接')?'待连接':'已连通'):'已安装'):'拿起'}</button>`;
+        return `<button class="roomPick ${(held?.s.r.id===r.id||ui.selected===r.id)?'chosen':''}" data-room="${i}"><i style="background:${esc(r.color)}"></i><span>${esc(r.name)}<small>${current?sizeLabel({...current.r,sizeMode:'fixed'}):sizeLabel(r)} · ${r.columns?'可覆柱':'避柱'}${current?.mirrored?' · 已镜像':''}</small></span>${current?(connections.length?(connections.some(c=>c.blocked||c.state==='待连接')?'待连接':'已连通'):'已安装'):'拿起'}</button>`;
       }).join('')}
       ${disconnected(p)?'<p class="bad">有房间组合缺少公共区末端，请编辑产品连接。</p>':''}
       <div id="linkStatus">${linkSummary(installedLinks)}</div>
@@ -2275,7 +2455,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     const sorted = model.blocks.slice().sort((a, b) => C.areaSqm(b.cells, BASE) - C.areaSqm(a.cells, BASE));
     for (const b of sorted) {
       const a = C.areaSqm(b.cells, BASE); sum += a;
-      h += `<tr><td><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${b.color};border:1px solid rgba(0,0,0,.25);margin-right:6px"></span>${esc(b.name)}</td><td>${a.toFixed(1)}㎡</td></tr>`;
+      h += `<tr><td><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${esc(b.color)};border:1px solid rgba(0,0,0,.25);margin-right:6px"></span>${esc(b.name)}</td><td>${a.toFixed(1)}㎡</td></tr>`;
     }
     h += `<tr class="sum"><td>房间合计</td><td>${sum.toFixed(1)}㎡</td></tr>`;
     h += `<tr class="sum"><td>公共区</td><td>${publicArea().toFixed(1)}㎡</td></tr>`;
@@ -2581,7 +2761,8 @@ if (typeof window !== 'undefined') window.Core = Core;
     model.columnKeys=ui.obstacleDraft.filter(item=>item.kind==='柱子').flatMap(item=>item.cells.map(c=>C.key(...c)));
     model.obstacles = [...next.values()];
     ui.obstacleDraft=null; ui.scanSummary=''; ui.addColumn=false;
-    check(); save(); beginEntranceReview(true);
+    check();save();
+    if(ui.directEdit){ui.directEdit=false;setStep(4);}else beginEntranceReview(true);
   }
 
   function openingWidth(edge) {
@@ -2733,6 +2914,31 @@ if (typeof window !== 'undefined') window.Core = Core;
     if (e.button !== 0) return;
     const [cx, cy, wx, wy] = cellAt(e);
 
+    if(!ui.calib&&!held&&!ui.obstacleDraft&&!ui.entranceDraft&&!ui.pen.pts.length&&!wand.strokes.length&&!e.altKey){
+      const jump=n=>{if(ui.step!==n){const old={...view};setStep(n);view=old;}};
+      const door=model.openings.find(o=>o.id===e.target.closest('[data-opening]')?.dataset.opening||edgeDistance(o.edge,wx/BASE,wy/BASE)*BASE*view.z<6);
+      const b=blockAt(cx,cy);
+      if(door){
+        jump(3);beginEntranceReview();ui.openingIndex=door.id;renderBar();render();return;
+      }
+      if(model.obstacles.some(([x,y])=>x===cx&&y===cy)){
+        jump(3);ui.directEdit=true;editObstacles();ui.obstacleIndex=ui.obstacleDraft.findIndex(o=>o.cells.some(([x,y])=>x===cx&&y===cy));renderBar();render();return;
+      }
+      if(b){
+        jump(4);ui.selected=b.id;
+        if(b.rule){
+          const box=C.bboxOf(b.cells);
+          roomDrag={start:b,sx:e.clientX,sy:e.clientY,x:Math.floor((box.x0+box.x1)/2)-cx,y:Math.floor((box.y0+box.y1)/2)-cy};
+          if(e.isTrusted)svg.setPointerCapture(e.pointerId);
+        }else drag={block:b,sx:e.clientX,sy:e.clientY,offx:cx-C.bboxOf(b.cells).x0,offy:cy-C.bboxOf(b.cells).y0};
+        renderLib();render();return;
+      }
+      if(e.target.closest('[data-site]')&&ui.step!==3){
+        jump(3);ui.siteFocus=true;render();return;
+      }
+      ui.siteFocus=false;
+      if(ui.step>=4&&model.img&&!model.boundary.some(([x,y])=>x===cx&&y===cy)&&wx>=model.img.ox&&wy>=model.img.oy&&wx<=model.img.ox+model.img.w*model.img.s&&wy<=model.img.oy+model.img.h*model.img.s){jump(1);render();}
+    }
     if (ui.calib) { ui.calib.pts.push([wx, wy]); if (ui.calib.pts.length === 2) askCalib(); render(); return; }
 
     if (ui.step === 1 || ui.step === 2) {
@@ -2793,6 +2999,7 @@ if (typeof window !== 'undefined') window.Core = Core;
 
   window.addEventListener('pointermove', e => {
     if(held?.resize?.id===e.pointerId)return updateResize(e);
+    if(roomDrag?.start&&!held&&Math.hypot(e.clientX-roomDrag.sx,e.clientY-roomDrag.sy)>4)pickup(roomDrag.start.rule,roomDrag.start.turn);
     if(roomDrag&&held){
       const [x,y]=cellAt(e),s=held.s;
       if(x+roomDrag.x!==s.x+Math.floor(s.w/2)||y+roomDrag.y!==s.y+Math.floor(s.h/2)){
@@ -2839,7 +3046,7 @@ if (typeof window !== 'undefined') window.Core = Core;
 
   window.addEventListener('pointerup', e => {
     if(held?.resize?.id===e.pointerId)return finishResize(e);
-    if(roomDrag){roomDrag=null;if(held&&!held.preview)toast(held.plans?.some(i=>i.terminal&&i.blocked)?'公共区出口受阻，请调整位置或朝向':held.plans?'无法留出 1.5 米通道，请调整房间位置或朝向':'位置不合适，请移到绿色区域');return;}
+    if(roomDrag){roomDrag=null;render();if(held&&!held.preview)toast(held.plans?.some(i=>i.terminal&&i.blocked)?'公共区出口受阻，请调整位置或朝向':held.plans?'无法留出 1.5 米通道，请调整房间位置或朝向':'位置不合适，请移到绿色区域');return;}
     if (ui.openingDrag?.id===e.pointerId) return finishOpeningEdit(e);
     if (ui.obstacleDrag?.id===e.pointerId) return finishObstacleEdit(e);
     if(wand.active && wand.active.id===e.pointerId) {
@@ -2895,7 +3102,8 @@ if (typeof window !== 'undefined') window.Core = Core;
 
   let spaceDown = false, shiftDown = false;
   window.addEventListener('keydown', e => {
-    if(editor.open)return;
+    if(!desk.hidden||editor.open||$('verifyWriter').open)return;
+    if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='s'){e.preventDefault();$('savePlan').click();return;}
     if(held&&e.key==='Escape'){held=null;roomDrag=null;renderLib();render();return;}
     if(held&&e.key.toLowerCase()==='r'&&held.s.r.rotate){pickup(held.s.r,(held.s.turn+1)%4);return;}
     if(brushing() && wand.strokes.length) {
@@ -3031,6 +3239,43 @@ if (typeof window !== 'undefined') window.Core = Core;
   // ---------- 选中后的浮动工具 ----------
   function placeFloat() {
     const b = ui.selected && model.blocks.find(x => x.id === ui.selected);
+    function pop(x,y,items){
+      const [left,top]=toScreen(x*BASE,y*BASE);
+      floatEl.replaceChildren();
+      for(const [label,fn] of items){
+        const btn=document.createElement('button');btn.className='btn sm';btn.textContent=label;btn.onclick=fn;floatEl.append(btn);
+      }
+      floatEl.classList.add('show');
+      const half=floatEl.offsetWidth/2+5;
+      floatEl.style.left=Math.max(half,Math.min(stage.clientWidth-half,left))+'px';
+      floatEl.style.top=Math.max(floatEl.offsetHeight+13,Math.min(stage.clientHeight-6,top))+'px';
+    }
+    if(held&&held.preview!==null&&!held.resize&&!roomDrag){
+      const s=held.s;
+      return pop(s.x+s.w/2,s.y,[['旋转',()=>s.r.rotate?$('turnRoom').click():toast('该房间禁止旋转')],['确认安装',install],['取消',()=>$('dropRoom').click()]]);
+    }
+    if(ui.obstacleDraft&&!ui.obstacleDrag&&ui.obstacleDraft[ui.obstacleIndex]){
+      const box=C.bboxOf(ui.obstacleDraft[ui.obstacleIndex].cells);
+      return pop((box.x0+box.x1)/2,box.y0,[['删除',removeDraftObstacle],['完成',()=>{ui.directEdit=true;confirmObstacles();}]]);
+    }
+    if(ui.entranceDraft&&!ui.openingDrag&&selectedOpening()){
+      const [x,y,a,b]=selectedOpening().edge;
+      return pop((x+a)/2,(y+b)/2,[['删除',deleteOpening],['完成',confirmEntrances]]);
+    }
+    if(b?.rule&&ui.step===4&&!held){
+      const bb=C.bboxOf(b.cells);
+      const corner=()=>{
+        const next={round:'chamfer',chamfer:'square',square:'round'}[b.rule.corner||model.corner.mode]||'chamfer';
+        snap();b.rule={...b.rule,corner:next};refresh();toast({round:'圆角',square:'直角',chamfer:'斜倒角'}[next]);
+      };
+      return pop((bb.x0+bb.x1)/2,bb.y0,[
+        ['移动',()=>pickup(b.rule,b.turn)],
+        ['旋转',()=>b.rule.rotate?pickup(b.rule,(b.turn+1)%4):toast('该房间禁止旋转')],
+        ['拉伸',()=>{if(b.rule.sizeMode!=='flex')return toast('固定尺寸，请在产品编辑中改为可调尺寸');pickup(b.rule,b.turn);toast('拖动白色手柄，再确认安装');}],
+        ['倒角',corner],['编辑',()=>editProduct(model.product)],
+        ['取下',()=>{snap();model.blocks=model.blocks.filter(v=>v!==b);ui.selected=null;refresh();}]
+      ]);
+    }
     if (!b || ui.step !== 4 || drag || stroke) { floatEl.classList.remove('show'); return; }
     const bb = C.bboxOf(b.cells), g = BASE;
     const [sx, sy] = toScreen((bb.x0 + bb.x1) / 2 * g, bb.y0 * g);
@@ -3054,6 +3299,7 @@ if (typeof window !== 'undefined') window.Core = Core;
 
   function rotateSelected() {
     const b = model.blocks.find(x => x.id === ui.selected); if (!b) return;
+    if(b.rule)return b.rule.rotate?pickup(b.rule,(b.turn+1)%4):toast('该房间禁止旋转');
     const cells = C.rotateCells(b.cells);
     const chk = C.canPlace(cells, model, b.id);
     if (!chk.ok) return toast(chk.reason);
@@ -3162,8 +3408,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       try {
         const m = JSON.parse(rd.result);
         if (!m.boundary) throw 0;
-        snap(); model = Object.assign(newModel(), migrateModel(m)); if (model.img) imgCache = model.img.src;
-        ui.selected = null; fit(); refresh(); toast('项目已打开');
+        if(!$('publishPlan').disabled&&!pending())openPlan({id:uuid(),model:m});
       } catch (err) { toast('这个文件打不开'); }
     };
     rd.readAsText(f); e.target.value = '';
@@ -3221,7 +3466,13 @@ if (typeof window !== 'undefined') window.Core = Core;
     el.id='phase'+(i+1);
     el.setAttribute('role','tab');
     el.setAttribute('aria-controls','panel');
-    el.onclick=()=>{if(ui.step!==i+1)setStep(i+1);};
+    el.onclick=()=>{if(ui.step!==i+1){
+        if(held||ui.pen.pts.length||ui.obstacleDraft||ui.entranceDraft||wand.strokes.length){
+          if(pending())return;
+          discardObstacleDraft();discardEntranceReview();resetBrush();ui.pen.pts=[];
+        }
+        setStep(i+1);
+      }};
     el.onkeydown=e=>{
       const target={ArrowLeft:(i+4)%5,ArrowRight:(i+1)%5,Home:0,End:4}[e.key];
       if(target===undefined)return;
@@ -3240,7 +3491,7 @@ if (typeof window !== 'undefined') window.Core = Core;
   load();
   ui.paintColor = '#BAE1FF';
   fit();
-  setStep(1);
+  setStep(1);initPlans();
 })();
 </script>
 </body>
