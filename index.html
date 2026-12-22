@@ -481,6 +481,41 @@ const Core = (() => {
     return { ok: true };
   }
 
+  function columnGroups(keys) {
+    const uniq = new Set(keys || []), cells = [];
+    for (const k of uniq) {
+      const [x, y] = String(k).split(',').map(Number);
+      if (Number.isFinite(x) && Number.isFinite(y)) cells.push([x, y]);
+    }
+    return components(cells);
+  }
+
+  // 老项目可能只保存了障碍物格子，没有保存“哪些是柱子”。
+  // 只有整组障碍都是彼此独立、外形紧凑的方形/圆形小障碍时，才把整组恢复为柱子；
+  // 混有墙线或其他形状的障碍时保持原样，避免把普通障碍误判成柱子。
+  function inferColumnKeys(model) {
+    const existing = new Set(model.columnKeys || []);
+    if (existing.size || !(model.obstacles || []).length) return existing;
+    const cells = model.obstacles.map(c => [c[0], c[1]]), occupied = cellSet(cells), seen = new Set(), inferred = new Set();
+    for (const [sx, sy] of cells) {
+      const first = key(sx, sy);
+      if (seen.has(first)) continue;
+      const stack = [[sx, sy]], group = [];
+      seen.add(first);
+      while (stack.length) {
+        const [x, y] = stack.pop(); group.push([x, y]);
+        for (const [nx, ny] of N4(x, y)) {
+          const nk = key(nx, ny);
+          if (occupied.has(nk) && !seen.has(nk)) { seen.add(nk); stack.push([nx, ny]); }
+        }
+      }
+      const bb = bboxOf(group), w = bb.x1 - bb.x0, h = bb.y1 - bb.y0;
+      if (!(w >= 3 && h >= 3 && Math.max(w, h) <= 24 && Math.min(w, h) / Math.max(w, h) >= 0.7 && group.length >= w * h * 0.6)) return new Set();
+      for (const [x, y] of group) inferred.add(key(x, y));
+    }
+    return inferred;
+  }
+
   function validate(model) {
     const issues = [];
     const bset = cellSet(model.boundary), hasB = model.boundary.length > 0;
@@ -500,22 +535,30 @@ const Core = (() => {
       if (blocked.length) issues.push({ type: 'blocked', cells: blocked, openingId: o.id, message: o.kind + '被挡住了' });
     }
     const obs = new Set(), columns = new Set(model.columnKeys || []);
+    if (!columns.size) for (const k of inferColumnKeys(model)) columns.add(k);
+    const groups = columns.size ? columnGroups(columns) : [];
     for (const [x, y] of (model.obstacles || [])) obs.add(key(x, y));
     for (const b of model.blocks) {
       const coversColumns = !!b.rule?.columns;
-      const bb = b.rule && !coversColumns ? bboxOf(b.cells) : null;
-      const hit = b.cells.filter(([x, y]) => {
-        const k = key(x, y);
-        if (!obs.has(k)) return false;
-        if (coversColumns) return !columns.has(k);   // 可覆柱房间：柱子可落在房内任意位置，其他障碍物仍不可压
-        if (b.rule && columns.has(k)) {
-          // 避柱房间只禁止柱子在内部；柱子落在房间最外一圈（房间边线压着柱子）可以接受。
-          return !(x === bb.x0 || x === bb.x1 - 1 || y === bb.y0 || y === bb.y1 - 1);
-        }
-        return true;
+      const plain = b.cells.filter(([x, y]) => {
+        const k = key(x, y), isColumn = columns.has(k);
+        return obs.has(k) && (coversColumns ? !isColumn : !b.rule ? true : !isColumn);
       });
+      let insideColumns = [];
+      if (b.rule && !coversColumns) {
+        const bb = bboxOf(b.cells), members = new Set(b.cells.map(c => key(c[0], c[1])));
+        for (const group of groups) {
+          const gb = bboxOf(group);
+          // 整根柱子都在房间内部（四条边都不贴房间边线）才算挡住；
+          // 柱子压在房间边线上、或有一小部分露在房间外，都是允许落位的。
+          if (gb.x0 > bb.x0 && gb.x1 < bb.x1 && gb.y0 > bb.y0 && gb.y1 < bb.y1) {
+            for (const [x, y] of group) if (members.has(key(x, y))) insideColumns.push([x, y]);
+          }
+        }
+      }
+      const hit = plain.concat(insideColumns);
       if (hit.length) {
-        const onlyInteriorColumns = b.rule && !coversColumns && hit.every(([x, y]) => columns.has(key(x, y)));
+        const onlyInteriorColumns = b.rule && !coversColumns && insideColumns.length && !plain.length;
         issues.push({ type: 'obstacle', cells: hit, blockId: b.id, message: onlyInteriorColumns ? '「' + b.name + '」内部有柱子' : '「' + b.name + '」与障碍物重叠' });
       }
     }
@@ -1033,7 +1076,7 @@ const Core = (() => {
     return {box:[x[0],y[0],x[1],y[1]],hits:snapped.filter(Boolean).length,snapped};
   }
   return { doorCandidates, obstacleCandidates, wallContour, wallBox, key, cellSet, components, unitEdges, outlineLoops, loopsToPath, areaSqm, bboxOf, rectCells, rotateCells, lineCells, nearestEdge, expandEdge, insideCellsOfEdge, canPlace, validate, narrowCells,
-    pointInPoly, polygonToCells, polygonArea, orthoPoint, snapPoint, closeOrtho, occupancy, detectLinesFromGray, parseDimLabel, matchScaleFromLines, pickScale, planBBoxFromLines };
+    pointInPoly, polygonToCells, polygonArea, orthoPoint, snapPoint, closeOrtho, occupancy, detectLinesFromGray, parseDimLabel, matchScaleFromLines, pickScale, planBBoxFromLines, columnGroups, inferColumnKeys };
 })();
 if (typeof window !== 'undefined') window.Core = Core;
 </script>
@@ -1098,6 +1141,10 @@ if (typeof window !== 'undefined') window.Core = Core;
 
   // 老项目里的格子是按「当时的网格」存的（比如 600 一格）；读进来时换算成 150 一格，图形保持不变
   function migrateModel(m) {
+    if (!(m.columnKeys && m.columnKeys.length)) {
+      const inferred = C.inferColumnKeys(m);
+      if (inferred.size) m.columnKeys = [...inferred];
+    }
     const oldUnit = m.unit || (m.grid || 600);   // 没 unit 的老数据 = 按当时的网格存的
     if (oldUnit === BASE) return m;
     const k = oldUnit / BASE;
@@ -2251,7 +2298,6 @@ if (typeof window !== 'undefined') window.Core = Core;
     const {x0,y0,x1,y1}=C.bboxOf(model.boundary);
     const stride=x1-x0+1;
     const sum=new Uint32Array(stride*(y1-y0+1));
-    const colSum=new Uint32Array(stride*(y1-y0+1));
     const index=(x,y)=>(y-y0)*stride+x-x0;
     const mark=([x,y],v)=>{if(x>=x0&&x<x1&&y>=y0&&y<y1)sum[index(x+1,y+1)]=v;};
     for(const cell of model.boundary) mark(cell,1);
@@ -2261,20 +2307,16 @@ if (typeof window !== 'undefined') window.Core = Core;
     for(const block of model.blocks)if(block.id!==ignore&&!(skipRooms&&block.rule))for(const cell of block.cells)mark(cell,0);
     const inside=C.cellSet(model.boundary);
     for(const door of model.openings)for(const cell of C.insideCellsOfEdge(door.edge,inside))mark(cell,0);
-    // 避柱房间的柱子先当作“软障碍”：只禁止占用房间内部，最外一圈贴柱/压柱允许。
-    for(const k of soft){const [x,y]=k.split(',').map(Number);if(x>=x0&&x<x1&&y>=y0&&y<y1)colSum[index(x+1,y+1)]=1;}
+    // 避柱房间只有当整根柱子完全落在房间内部才禁止；柱子压边线或跨边线时允许。
+    const pillarBoxes=soft.size?C.columnGroups(soft).map(g=>{const b=C.bboxOf(g);return [b.x0,b.x1,b.y0,b.y1];}):[];
     for(let y=y0+1;y<=y1;y++)for(let x=x0+1;x<=x1;x++){
       const i=index(x,y);sum[i]+=sum[i-1]+sum[i-stride]-sum[i-stride-1];
-      colSum[i]+=colSum[i-1]+colSum[i-stride]-colSum[i-stride-1];
     }
     return {x0,y0,x1,y1,fits(x,y,w,h){
       if(x<x0||y<y0||x+w>x1||y+h>y1)return false;
       return sum[index(x+w,y+h)]-sum[index(x+w,y)]-sum[index(x,y+h)]+sum[index(x,y)]===w*h;
     },columnInterior(x,y,w,h){
-      if(!soft.size||w<3||h<3)return false;
-      const xa=x+1,ya=y+1,xb=x+w-1,yb=y+h-1;
-      if(xa<x0||ya<y0||xb>x1||yb>y1)return false;
-      return colSum[index(xb,yb)]-colSum[index(xa,yb)]-colSum[index(xb,ya)]+colSum[index(xa,ya)]>0;
+      return pillarBoxes.some(([px0,px1,py0,py1])=>px0>x&&px1<x+w&&py0>y&&py1<y+h);
     }};
   }
   function shape(r,turn,x=0,y=0,mirrored=false){
@@ -2504,7 +2546,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       }).join('')}
       ${disconnected(p)?'<p class="bad">有房间组合缺少公共区末端，请编辑产品连接。</p>':''}
       <div id="linkStatus">${linkSummary(installedLinks)}</div>
-      ${held?`<p>绿色区域是可以放下的位置，半透明红色是不能放的位置（蓝色为自动通道，红色虚线表示无法连通）。把房间中心放到绿色区域后点「安装」。避柱房间的柱子不能落在房间内部，贴着房间边线可以。</p>${held.s.r.sizeMode==='flex'?`<p>拖动白色手柄调节尺寸，然后点「安装」。<br>允许范围 ${sizeLabel(p.rooms.find(r=>r.id===held.s.r.id))}<br><b id="liveSize">${held.s.r.w} × ${held.s.r.h} mm</b></p>`:''}<div class="actions"><button class="btn" id="turnRoom" ${held.s.r.rotate?'':'disabled'}>旋转 90°</button><button class="btn" id="mirrorRoom" aria-pressed="${held.s.mirrored}" ${held.s.r.mirror?'':'disabled'}>${held.s.mirrored?'还原镜像':'镜像'}</button><button class="btn" id="dropRoom">取消</button>${list.some(o=>o.r.id===held.s.r.id)?'<button class="btn" id="uninstall">取下</button>':''}<button class="btn main" id="installRoom">安装</button></div>`:''}
+      ${held?`<p>绿色区域是可以放下的位置，半透明红色是不能放的位置（蓝色为自动通道，红色虚线表示无法连通）。把房间中心放到绿色区域后点「安装」。避柱房间只禁止整根柱子完全落在房间内部；柱子压在边线上或跨着边线都可以。</p>${held.s.r.sizeMode==='flex'?`<p>拖动白色手柄调节尺寸，然后点「安装」。<br>允许范围 ${sizeLabel(p.rooms.find(r=>r.id===held.s.r.id))}<br><b id="liveSize">${held.s.r.w} × ${held.s.r.h} mm</b></p>`:''}<div class="actions"><button class="btn" id="turnRoom" ${held.s.r.rotate?'':'disabled'}>旋转 90°</button><button class="btn" id="mirrorRoom" aria-pressed="${held.s.mirrored}" ${held.s.r.mirror?'':'disabled'}>${held.s.mirrored?'还原镜像':'镜像'}</button><button class="btn" id="dropRoom">取消</button>${list.some(o=>o.r.id===held.s.r.id)?'<button class="btn" id="uninstall">取下</button>':''}<button class="btn main" id="installRoom">安装</button></div>`:''}
       <button class="btn wide" id="repack">重新自动排布</button>`:''}`;
     $('createProduct').onclick=()=>editProduct();
     lib.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editProduct(products[b.dataset.edit]));
