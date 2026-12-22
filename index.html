@@ -499,12 +499,25 @@ const Core = (() => {
       const blocked = insideCellsOfEdge(o.edge, bset).filter(([x, y]) => occ.has(key(x, y)));
       if (blocked.length) issues.push({ type: 'blocked', cells: blocked, openingId: o.id, message: o.kind + '被挡住了' });
     }
-    const obs = new Set();
+    const obs = new Set(), columns = new Set(model.columnKeys || []);
     for (const [x, y] of (model.obstacles || [])) obs.add(key(x, y));
     for (const b of model.blocks) {
-      const allowed=new Set(b.rule?.columns?model.columnKeys||[]:[]);
-      const hit = b.cells.filter(([x, y]) => obs.has(key(x, y))&&!allowed.has(key(x,y)));
-      if (hit.length) issues.push({ type: 'obstacle', cells: hit, blockId: b.id, message: '「' + b.name + '」与障碍物重叠' });
+      const coversColumns = !!b.rule?.columns;
+      const bb = b.rule && !coversColumns ? bboxOf(b.cells) : null;
+      const hit = b.cells.filter(([x, y]) => {
+        const k = key(x, y);
+        if (!obs.has(k)) return false;
+        if (coversColumns) return !columns.has(k);   // 可覆柱房间：柱子可落在房内任意位置，其他障碍物仍不可压
+        if (b.rule && columns.has(k)) {
+          // 避柱房间只禁止柱子在内部；柱子落在房间最外一圈（房间边线压着柱子）可以接受。
+          return !(x === bb.x0 || x === bb.x1 - 1 || y === bb.y0 || y === bb.y1 - 1);
+        }
+        return true;
+      });
+      if (hit.length) {
+        const onlyInteriorColumns = b.rule && !coversColumns && hit.every(([x, y]) => columns.has(key(x, y)));
+        issues.push({ type: 'obstacle', cells: hit, blockId: b.id, message: onlyInteriorColumns ? '「' + b.name + '」内部有柱子' : '「' + b.name + '」与障碍物重叠' });
+      }
     }
     return issues;
   }
@@ -2143,9 +2156,9 @@ if (typeof window !== 'undefined') window.Core = Core;
   function routeMask(){
     return model.boundary.length?siteMask(false,null,true):null;
   }
-  function trial(s){
+  function trial(s,store=true){
     const plans=planLinks(model.product,[...held.others,s],held.routing);
-    held.plans=plans;
+    if(store)held.plans=plans;
     return !plans.some(item=>item.blocked);
   }
   function editProduct(product) {
@@ -2234,24 +2247,34 @@ if (typeof window !== 'undefined') window.Core = Core;
   }
 
   // Prefix sums let the preview and solver check a complete footprint in constant time.
-  function siteMask(columns,ignore,skipRooms=false) {
+  function siteMask(columns,ignore,skipRooms=false,softColumns=false) {
     const {x0,y0,x1,y1}=C.bboxOf(model.boundary);
     const stride=x1-x0+1;
     const sum=new Uint32Array(stride*(y1-y0+1));
+    const colSum=new Uint32Array(stride*(y1-y0+1));
     const index=(x,y)=>(y-y0)*stride+x-x0;
     const mark=([x,y],v)=>{if(x>=x0&&x<x1&&y>=y0&&y<y1)sum[index(x+1,y+1)]=v;};
     for(const cell of model.boundary) mark(cell,1);
-    const pass=new Set(columns?model.columnKeys||[]:[]);
-    for(const cell of model.obstacles)if(!pass.has(C.key(...cell)))mark(cell,0);
+    const colKeys=new Set(model.columnKeys||[]);
+    const pass=new Set(columns?colKeys:[]), soft=new Set(!columns&&softColumns?colKeys:[]);
+    for(const cell of model.obstacles)if(!pass.has(C.key(...cell))&&!soft.has(C.key(...cell)))mark(cell,0);
     for(const block of model.blocks)if(block.id!==ignore&&!(skipRooms&&block.rule))for(const cell of block.cells)mark(cell,0);
     const inside=C.cellSet(model.boundary);
     for(const door of model.openings)for(const cell of C.insideCellsOfEdge(door.edge,inside))mark(cell,0);
+    // 避柱房间的柱子先当作“软障碍”：只禁止占用房间内部，最外一圈贴柱/压柱允许。
+    for(const k of soft){const [x,y]=k.split(',').map(Number);if(x>=x0&&x<x1&&y>=y0&&y<y1)colSum[index(x+1,y+1)]=1;}
     for(let y=y0+1;y<=y1;y++)for(let x=x0+1;x<=x1;x++){
       const i=index(x,y);sum[i]+=sum[i-1]+sum[i-stride]-sum[i-stride-1];
+      colSum[i]+=colSum[i-1]+colSum[i-stride]-colSum[i-stride-1];
     }
     return {x0,y0,x1,y1,fits(x,y,w,h){
       if(x<x0||y<y0||x+w>x1||y+h>y1)return false;
       return sum[index(x+w,y+h)]-sum[index(x+w,y)]-sum[index(x,y+h)]+sum[index(x,y)]===w*h;
+    },columnInterior(x,y,w,h){
+      if(!soft.size||w<3||h<3)return false;
+      const xa=x+1,ya=y+1,xb=x+w-1,yb=y+h-1;
+      if(xa<x0||ya<y0||xb>x1||yb>y1)return false;
+      return colSum[index(xb,yb)]-colSum[index(xa,yb)]-colSum[index(xb,ya)]+colSum[index(xa,ya)]>0;
     }};
   }
   function shape(r,turn,x=0,y=0,mirrored=false){
@@ -2292,7 +2315,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     return s.x<o.x+o.w&&s.x+s.w>o.x&&s.y<o.y+o.h&&s.y+s.h>o.y;
   }
   function validRoom(s,mask,others){
-    return mask.fits(s.x,s.y,s.w,s.h)&&!others.some(o=>overlaps(s,o));
+    return mask.fits(s.x,s.y,s.w,s.h)&&!others.some(o=>overlaps(s,o))&&!mask.columnInterior(s.x,s.y,s.w,s.h);
   }
   function materialize(s){
     return {id:s.r.id,name:s.r.name,color:s.r.color,rule:s.r,turn:s.turn,mirrored:s.mirrored,cells:C.rectCells(s.x,s.y,s.w,s.h)};
@@ -2318,7 +2341,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       if(chosen.length===product.rooms.length)return true;
       const remaining=product.rooms.filter(r=>!chosen.some(s=>s.r.id===r.id));
       const r=remaining.find(r=>neighbors(r).length)||remaining[0],near=neighbors(r);
-      if(!masks.has(r.columns))masks.set(r.columns,siteMask(r.columns));
+      if(!masks.has(r.columns))masks.set(r.columns,siteMask(r.columns,null,false,true));
       const mask=masks.get(r.columns);
       for(const direct of (near.length?(allowRoutes?[true,false]:[true]):[false])){
         for(const mirrored of (r.mirror?[false,true]:[false]))for(let t=0;t<(r.rotate?4:1);t++){
@@ -2370,7 +2393,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     const current=held?.s.r.id===r.id && turn!==undefined ? held.s : old;
     const keepPosition=current&&(current!==held?.s||held.preview!==null);
     const s=shape(current?.r??r,turn??old?.turn??0,0,0,mirrored??current?.mirrored);
-    const mask=siteMask(r.columns,r.id),others=placed(r.id);
+    const mask=siteMask(r.columns,r.id,false,true),others=placed(r.id);
     held={s,mask,others,preview:null,routing:routeMask()};
     ui.selected=null;
     rebuildSafeArea();
@@ -2382,20 +2405,37 @@ if (typeof window !== 'undefined') window.Core = Core;
   function rebuildSafeArea(){
     const {mask,others}=held;
     const s={...held.s};
-    const paths=[],targets=[];
-    for(let y=mask.y0;y<=mask.y1-s.h;y++){
-      let start=null;
-      for(let x=mask.x0;x<=mask.x1-s.w+1;x++){
-        s.x=x;s.y=y;
-        if(validRoom(s,mask,others)){if(start===null)start=x;}
-        else if(start!==null){
-          if(x-start<=3&&targets.length<50)targets.push([start+Math.floor(s.w/2),y+Math.floor(s.h/2)]);
-          paths.push(`M${start+Math.floor(s.w/2)} ${y+Math.floor(s.h/2)}h${x-start}v1h-${x-start}Z`);start=null;
-        }
+    const W=mask.x1-mask.x0,H=mask.y1-mask.y0,zone=new Uint8Array(W*H);
+    // 场地内先全部标成红色（不可放），房间中心能完整落下的位置再标成绿色。
+    for(const [x,y] of model.boundary)if(x>=mask.x0&&x<mask.x1&&y>=mask.y0&&y<mask.y1)zone[(y-mask.y0)*W+x-mask.x0]=1;
+    const targets=[];
+    if(s.w<=W&&s.h<=H)for(let y=mask.y0;y<=mask.y1-s.h;y++)for(let x=mask.x0;x<=mask.x1-s.w;x++){
+      s.x=x;s.y=y;
+      if(validRoom(s,mask,others)&&trial(s,false)){
+        const cx=x+Math.floor(s.w/2),cy=y+Math.floor(s.h/2);
+        if(cx>=mask.x0&&cx<mask.x1&&cy>=mask.y0&&cy<mask.y1)zone[(cy-mask.y0)*W+cx-mask.x0]=2;
       }
     }
-    held.targets=paths.length<=6?targets:[];
-    held.path=paths.join('');
+    const green=[],blocked=[];let greenRuns=0,greenCells=0,blockedCells=0;
+    for(let gy=0;gy<H;gy++){
+      let state=0,run=0;
+      for(let gx=0;gx<=W;gx++){
+        const v=gx<W?zone[gy*W+gx]:0;
+        if(v===state)continue;
+        if(state){
+          const len=gx-run,d=`M${mask.x0+run} ${mask.y0+gy}h${len}v1h-${len}Z`;
+          if(state===2){
+            green.push(d);greenRuns++;greenCells+=len;
+            if(len<=3&&targets.length<50)targets.push([mask.x0+run,mask.y0+gy]);
+          }else{blocked.push(d);blockedCells+=len;}
+        }
+        state=v;run=gx;
+      }
+    }
+    held.targets=greenRuns<=6?targets:[];
+    held.path=green.join('');
+    held.blockedPath=blocked.join('');
+    held.zoneCounts={allowed:greenCells,blocked:blockedCells};
   }
   function previewAt(x,y){
     const s=held.s;
@@ -2430,7 +2470,11 @@ if (typeof window !== 'undefined') window.Core = Core;
     }
     if(!held)return html;
     const {s,path,preview}=held;
-    html+=`<g transform="scale(${BASE})" pointer-events="none"><path fill="#08b471" fill-opacity=".48" d="${held.resize?'':path}"/>`;
+    html+=`<g transform="scale(${BASE})" pointer-events="none">`;
+    if(!held.resize){
+      html+=`<path class="placement-zone blocked" data-zone="blocked" data-cell-count="${held.zoneCounts?.blocked||0}" fill="#ff5b52" fill-opacity=".24" d="${held.blockedPath||''}"/>`;
+      html+=`<path class="placement-zone allowed" data-zone="allowed" data-cell-count="${held.zoneCounts?.allowed||0}" fill="#08b471" fill-opacity=".46" d="${path||''}"/>`;
+    }
     for(const [x,y] of held.targets)html+=`<circle cx="${x+.5}" cy="${y+.5}" r="${7/view.z/BASE}" fill="none" stroke="#008855" stroke-width="${2/view.z/BASE}"/>`;
     if(preview!==null)html+=`<rect x="${s.x}" y="${s.y}" width="${s.w}" height="${s.h}" fill="${preview?s.r.color:'#ff7368'}" fill-opacity=".8" stroke="${preview?'#008455':'#c22926'}" stroke-width="${2/view.z/BASE}"/>`;
     if(preview!==null)for(const key of ['entry','exit']){
@@ -2460,7 +2504,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       }).join('')}
       ${disconnected(p)?'<p class="bad">有房间组合缺少公共区末端，请编辑产品连接。</p>':''}
       <div id="linkStatus">${linkSummary(installedLinks)}</div>
-      ${held?`<p>绿色表示房间尺寸可放，蓝色为自动通道。红色虚线表示无法连通，请调整位置后再安装。</p>${held.s.r.sizeMode==='flex'?`<p>拖动白色手柄调节尺寸，然后点「安装」。<br>允许范围 ${sizeLabel(p.rooms.find(r=>r.id===held.s.r.id))}<br><b id="liveSize">${held.s.r.w} × ${held.s.r.h} mm</b></p>`:''}<div class="actions"><button class="btn" id="turnRoom" ${held.s.r.rotate?'':'disabled'}>旋转 90°</button><button class="btn" id="mirrorRoom" aria-pressed="${held.s.mirrored}" ${held.s.r.mirror?'':'disabled'}>${held.s.mirrored?'还原镜像':'镜像'}</button><button class="btn" id="dropRoom">取消</button>${list.some(o=>o.r.id===held.s.r.id)?'<button class="btn" id="uninstall">取下</button>':''}<button class="btn main" id="installRoom">安装</button></div>`:''}
+      ${held?`<p>绿色区域是可以放下的位置，半透明红色是不能放的位置（蓝色为自动通道，红色虚线表示无法连通）。把房间中心放到绿色区域后点「安装」。避柱房间的柱子不能落在房间内部，贴着房间边线可以。</p>${held.s.r.sizeMode==='flex'?`<p>拖动白色手柄调节尺寸，然后点「安装」。<br>允许范围 ${sizeLabel(p.rooms.find(r=>r.id===held.s.r.id))}<br><b id="liveSize">${held.s.r.w} × ${held.s.r.h} mm</b></p>`:''}<div class="actions"><button class="btn" id="turnRoom" ${held.s.r.rotate?'':'disabled'}>旋转 90°</button><button class="btn" id="mirrorRoom" aria-pressed="${held.s.mirrored}" ${held.s.r.mirror?'':'disabled'}>${held.s.mirrored?'还原镜像':'镜像'}</button><button class="btn" id="dropRoom">取消</button>${list.some(o=>o.r.id===held.s.r.id)?'<button class="btn" id="uninstall">取下</button>':''}<button class="btn main" id="installRoom">安装</button></div>`:''}
       <button class="btn wide" id="repack">重新自动排布</button>`:''}`;
     $('createProduct').onclick=()=>editProduct();
     lib.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editProduct(products[b.dataset.edit]));
