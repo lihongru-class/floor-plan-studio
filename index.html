@@ -262,8 +262,6 @@ body:not([data-phase="4"]) .demoActions{display:none}
 <input type="file" id="fileImg" accept="image/*" hidden>
 <input type="file" id="fileJson" accept=".json,application/json" hidden>
 
-<script src="vendor/tesseract/tesseract.min.js"></script>
-
 <!-- ============ 纯逻辑内核：几何 / 面积 / 规则（不依赖浏览器，可单独测试） ============ -->
 <script id="core">
 const Core = (() => {
@@ -1178,6 +1176,45 @@ if (typeof window !== 'undefined') window.Core = Core;
   let ui = { step: 1, tool: 'paint', selected: null, stamp: null, overlap: false, calib: null, narrow: null, issues: [],
     pen: { pts: [], hover: null }, penOrtho: true, step3Mode: 'pen' };
   let history = [], imgCache = null, stroke = null, drag = null, lastCell = null, panning = null;
+  let imgDisplaySource = null, imgDisplayUrl = null;
+  let cachedPublicArea = null;
+  const bboxCache = new WeakMap();
+  const cellSetCache = new WeakMap();
+  function cellsBox(cells) {
+    let bb = bboxCache.get(cells);
+    if (!bb) { bb = C.bboxOf(cells); bboxCache.set(cells, bb); }
+    return bb;
+  }
+  function cellsSet(cells) {
+    let set = cellSetCache.get(cells);
+    if (!set) { set = C.cellSet(cells); cellSetCache.set(cells, set); }
+    return set;
+  }
+
+  // 底图在模型里是体积很大的 data URL；重绘时不能每帧把它重新塞进 SVG 字符串。
+  // 这里为显示层生成一个短 blob URL，原 data URL 仍保留，用于保存项目和导出。
+  function imageDisplayHref(src) {
+    if (src === imgDisplaySource && imgDisplayUrl) return imgDisplayUrl;
+    if (imgDisplayUrl) { try { URL.revokeObjectURL(imgDisplayUrl); } catch (e) { } imgDisplayUrl = null; }
+    imgDisplaySource = src || '';
+    imgDisplayUrl = imgDisplaySource;
+    if (/^data:/i.test(imgDisplaySource)) {
+      try {
+        const comma = imgDisplaySource.indexOf(',');
+        if (comma > 0) {
+          const meta = imgDisplaySource.slice(5, comma), mime = meta.split(';')[0] || 'application/octet-stream';
+          if (/;base64/i.test(meta)) {
+            const raw = atob(imgDisplaySource.slice(comma + 1)), bytes = new Uint8Array(raw.length);
+            for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            imgDisplayUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+          } else {
+            imgDisplayUrl = URL.createObjectURL(new Blob([decodeURIComponent(imgDisplaySource.slice(comma + 1))], { type: mime }));
+          }
+        }
+      } catch (e) { imgDisplayUrl = imgDisplaySource; }
+    }
+    return imgDisplayUrl;
+  }
 
   const uid = () => Math.random().toString(36).slice(2, 9);
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -1216,6 +1253,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     cancelRecognition();
     const {model:m,...meta}=row;
     active=meta;model=Object.assign(newModel(),migrateModel(m));imgCache=model.img?.src||null;
+    cachedPublicArea=null;
     history=[];drag=stroke=panning=held=roomDrag=null;
     discardEntranceReview();discardObstacleDraft();resetBrush();hideFloat();
     ui.issues=[];ui.narrow=null;ui.pen={pts:[],hover:null};
@@ -1384,11 +1422,16 @@ if (typeof window !== 'undefined') window.Core = Core;
   }
   function contentBBox(includeImg) {
     let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    const add = (x, y) => { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
-    const g = BASE;
-    for (const [cx, cy] of model.boundary) { add(cx * g, cy * g); add((cx + 1) * g, (cy + 1) * g); }
-    for (const b of model.blocks) for (const [cx, cy] of b.cells) { add(cx * g, cy * g); add((cx + 1) * g, (cy + 1) * g); }
-    if (includeImg && model.img) { const im = model.img; add(im.ox, im.oy); add(im.ox + im.w * im.s, im.oy + im.h * im.s); }
+    const addBox = (bb) => {
+      const ax = bb.x0 * BASE, ay = bb.y0 * BASE, bx = bb.x1 * BASE, by = bb.y1 * BASE;
+      if (ax < x0) x0 = ax; if (ay < y0) y0 = ay; if (bx > x1) x1 = bx; if (by > y1) y1 = by;
+    };
+    if (model.boundary.length) addBox(cellsBox(model.boundary));
+    for (const b of model.blocks) if (b.cells.length) addBox(cellsBox(b.cells));
+    if (includeImg && model.img) {
+      const im = model.img, ax = im.ox, ay = im.oy, bx = im.ox + im.w * im.s, by = im.oy + im.h * im.s;
+      if (ax < x0) x0 = ax; if (ay < y0) y0 = ay; if (bx > x1) x1 = bx; if (by > y1) y1 = by;
+    }
     return x0 > x1 ? null : { x0, y0, x1, y1 };
   }
   function fit() {
@@ -1435,7 +1478,8 @@ if (typeof window !== 'undefined') window.Core = Core;
     if (model.img) {
       const im = model.img;
       const f = im.gray && im.invert ? 'fGrayInv' : im.gray ? 'fGray' : im.invert ? 'fInv' : '';
-      s += `<image href="${esc(im.src)}" x="${im.ox}" y="${im.oy}" width="${im.w * im.s}" height="${im.h * im.s}" opacity="${im.opacity}"${f ? ' filter="url(#' + f + ')"' : ''}/>`;
+      const href = opts.embedImage ? im.src : imageDisplayHref(im.src);
+      s += `<image href="${esc(href)}" x="${im.ox}" y="${im.oy}" width="${im.w * im.s}" height="${im.h * im.s}" opacity="${im.opacity}"${f ? ' filter="url(#' + f + ')"' : ''}/>`;
     }
     s += `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" fill="url(#pGrid)"/>`;
 
@@ -1459,7 +1503,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       s += `<path d="${pathOfCells(model.obstacles,0,'square')}" fill="#50545b" stroke="#111" stroke-width="${2*u}"/>`;
     }
     // 出入口
-    const bset = C.cellSet(model.boundary);
+    const bset = cellsSet(model.boundary);
     const showEntranceDraft = !opts.noSel && ui.step===3 && ui.step3Mode==='entrance' && ui.entranceDraft;
     for (const o of showEntranceDraft || model.openings) {
       const [x1,y1,x2,y2] = o.edge;
@@ -1494,7 +1538,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     // 文字
     for (const b of model.blocks) {
       if(!opts.noSel && held?.preview!==null && held?.s.r.id===b.id)continue;
-      const bb = C.bboxOf(b.cells);
+      const bb = cellsBox(b.cells);
       const cx = (bb.x0 + bb.x1) / 2 * g, cy = (bb.y0 + bb.y1) / 2 * g;
       const unit=Math.min(u,(bb.x1-bb.x0)*g/(Math.max(6,Array.from(b.name).length)*14),(bb.y1-bb.y0)*g/36);
       const big = Math.min(bb.x1 - bb.x0, bb.y1 - bb.y0) * g > 34 * unit;
@@ -1561,7 +1605,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     }
     if(opts.noSel||ui.step===5||(ui.step===4&&held?.preview==null))s+=routeMarkup(installedLinks,z);
     if(model.boundary.length){
-      const b=C.bboxOf(model.boundary),label=(model.name||'未命名项目')+' · '+fmtArea(model.boundary)+' ㎡';
+      const b=cellsBox(model.boundary),label=(model.name||'未命名项目')+' · '+fmtArea(model.boundary)+' ㎡';
       const font=Math.min(17*u,box.w*.85/label.length);
       s+='<text data-site="1" x="'+b.x0*g+'" y="'+(b.y0*g-12*u)+'" font-size="'+font+'" font-weight="700" fill="#163c37" stroke="white" stroke-width="'+3*u+'" paint-order="stroke">'+esc(label)+'</text>';
     }
@@ -1593,13 +1637,14 @@ if (typeof window !== 'undefined') window.Core = Core;
 
 
     const n = ui.issues.length + (ui.narrow ? ui.narrow.length : 0);
-    statusEl.innerHTML =
+    const markup =
       `<span>网格 <b>${model.grid}mm</b></span>` +
       `<span>场地 <b>${site.toFixed(1)}㎡</b></span>` +
       `<span>房间 <b>${model.blocks.length}</b> 个 · <b>${rooms.toFixed(1)}㎡</b></span>` +
       `<span>公共区 <b>${publicArea().toFixed(1)}㎡</b></span>` +
       (n ? `<span class="bad">⚠ ${n} 处问题</span>` : `<span style="color:#00b42a">✓ 没有冲突</span>`) +
       `<span style="margin-left:auto">滚轮缩放 · 按住空格或右键拖动平移</span>`;
+    if(statusEl.innerHTML!==markup)statusEl.innerHTML=markup;
   }
 
   // ---------- 顶部步骤与工具条 ----------
@@ -2336,7 +2381,7 @@ if (typeof window !== 'undefined') window.Core = Core;
   }
   function placed(except){
     return model.blocks.filter(b=>b.rule&&b.id!==except).map(b=>{
-      const box=C.bboxOf(b.cells);return shape(b.rule,b.turn,box.x0,box.y0,b.mirrored);
+      const box=cellsBox(b.cells);return shape(b.rule,b.turn,box.x0,box.y0,b.mirrored);
     });
   }
   function joint(a,b,ak,bk){
@@ -2449,11 +2494,12 @@ if (typeof window !== 'undefined') window.Core = Core;
     const s={...held.s};
     const W=mask.x1-mask.x0,H=mask.y1-mask.y0,zone=new Uint8Array(W*H);
     // 场地内先全部标成红色（不可放），房间中心能完整落下的位置再标成绿色。
+    // 这里只做便宜的几何判断；路线/连接由 hover 时的 previewAt → trial 实时检查，不能逐格跑 BFS。
     for(const [x,y] of model.boundary)if(x>=mask.x0&&x<mask.x1&&y>=mask.y0&&y<mask.y1)zone[(y-mask.y0)*W+x-mask.x0]=1;
     const targets=[];
     if(s.w<=W&&s.h<=H)for(let y=mask.y0;y<=mask.y1-s.h;y++)for(let x=mask.x0;x<=mask.x1-s.w;x++){
       s.x=x;s.y=y;
-      if(validRoom(s,mask,others)&&trial(s,false)){
+      if(validRoom(s,mask,others)){
         const cx=x+Math.floor(s.w/2),cy=y+Math.floor(s.h/2);
         if(cx>=mask.x0&&cx<mask.x1&&cy>=mask.y0&&cy<mask.y1)zone[(cy-mask.y0)*W+cx-mask.x0]=2;
       }
@@ -2546,7 +2592,7 @@ if (typeof window !== 'undefined') window.Core = Core;
       }).join('')}
       ${disconnected(p)?'<p class="bad">有房间组合缺少公共区末端，请编辑产品连接。</p>':''}
       <div id="linkStatus">${linkSummary(installedLinks)}</div>
-      ${held?`<p>绿色区域是可以放下的位置，半透明红色是不能放的位置（蓝色为自动通道，红色虚线表示无法连通）。把房间中心放到绿色区域后点「安装」。避柱房间只禁止整根柱子完全落在房间内部；柱子压在边线上或跨着边线都可以。</p>${held.s.r.sizeMode==='flex'?`<p>拖动白色手柄调节尺寸，然后点「安装」。<br>允许范围 ${sizeLabel(p.rooms.find(r=>r.id===held.s.r.id))}<br><b id="liveSize">${held.s.r.w} × ${held.s.r.h} mm</b></p>`:''}<div class="actions"><button class="btn" id="turnRoom" ${held.s.r.rotate?'':'disabled'}>旋转 90°</button><button class="btn" id="mirrorRoom" aria-pressed="${held.s.mirrored}" ${held.s.r.mirror?'':'disabled'}>${held.s.mirrored?'还原镜像':'镜像'}</button><button class="btn" id="dropRoom">取消</button>${list.some(o=>o.r.id===held.s.r.id)?'<button class="btn" id="uninstall">取下</button>':''}<button class="btn main" id="installRoom">安装</button></div>`:''}
+      ${held?`<p>绿色区域表示尺寸、边界和避柱条件允许放下（半透明红色表示放不下）。悬停到具体位置时，还会实时校验连接和 1.5 米通道：只有预览也变成绿色才能安装，蓝色为自动通道，红色虚线表示无法连通。避柱房间只禁止整根柱子完全落在房间内部；柱子压在边线上或跨着边线都可以。</p>${held.s.r.sizeMode==='flex'?`<p>拖动白色手柄调节尺寸，然后点「安装」。<br>允许范围 ${sizeLabel(p.rooms.find(r=>r.id===held.s.r.id))}<br><b id="liveSize">${held.s.r.w} × ${held.s.r.h} mm</b></p>`:''}<div class="actions"><button class="btn" id="turnRoom" ${held.s.r.rotate?'':'disabled'}>旋转 90°</button><button class="btn" id="mirrorRoom" aria-pressed="${held.s.mirrored}" ${held.s.r.mirror?'':'disabled'}>${held.s.mirrored?'还原镜像':'镜像'}</button><button class="btn" id="dropRoom">取消</button>${list.some(o=>o.r.id===held.s.r.id)?'<button class="btn" id="uninstall">取下</button>':''}<button class="btn main" id="installRoom">安装</button></div>`:''}
       <button class="btn wide" id="repack">重新自动排布</button>`:''}`;
     $('createProduct').onclick=()=>editProduct();
     lib.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editProduct(products[b.dataset.edit]));
@@ -2576,10 +2622,12 @@ if (typeof window !== 'undefined') window.Core = Core;
     else if(ui.step===5)renderStats();
     else lib.innerHTML='';
   }
-  function publicArea(){
+  function publicArea(refresh=false){
+    if(!refresh&&cachedPublicArea!==null)return cachedPublicArea;
     const used=C.cellSet(model.obstacles);
     for(const b of model.blocks)for(const cell of b.cells)used.add(C.key(...cell));
-    return model.boundary.reduce((count,c)=>count+Number(!used.has(C.key(...c))),0)*BASE*BASE/1e6;
+    cachedPublicArea=model.boundary.reduce((count,c)=>count+Number(!used.has(C.key(...c))),0)*BASE*BASE/1e6;
+    return cachedPublicArea;
   }
   function renderStats() {
     const site = C.areaSqm(model.boundary, BASE);
@@ -2609,6 +2657,7 @@ if (typeof window !== 'undefined') window.Core = Core;
   // ---------- 规则检查 ----------
   function check() {
     ui.issues=C.validate(model);
+    publicArea(true);
     installedLinks=model.product?planLinks(model.product,placed(),routeMask()):[];
     if(model.product&&disconnected(model.product))ui.issues.push({cells:[],message:'有房间组合缺少公共区末端，请编辑产品连接'});
     for(const item of installedLinks)if(item.blocked)ui.issues.push({cells:[],message:linkLabel(item)+' · '+item.state});
@@ -3588,18 +3637,35 @@ if (typeof window !== 'undefined') window.Core = Core;
     return out;
   }
 
+  let ocrScriptPromise=null;
+  function loadOcrRuntime(){
+    if(window.Tesseract)return Promise.resolve(window.Tesseract);
+    if(!ocrScriptPromise){
+      ocrScriptPromise=new Promise((resolve,reject)=>{
+        const script=document.createElement('script');
+        script.src=new URL('./vendor/tesseract/tesseract.min.js',location.href).href;
+        script.onload=()=>window.Tesseract?resolve(window.Tesseract):reject(new Error('OCR runtime unavailable'));
+        script.onerror=()=>{ocrScriptPromise=null;reject(new Error('OCR runtime unavailable'));};
+        document.head.append(script);
+      });
+    }
+    return ocrScriptPromise;
+  }
+
   function getOcrWorker(){
     if(ocrWorkerPromise)return ocrWorkerPromise;
-    if(!window.Tesseract)return Promise.reject(new Error('OCR runtime unavailable'));
-    const base=new URL('./vendor/tesseract/',location.href).href;
-    ocrWorkerPromise=Tesseract.createWorker('eng',1,{
-      workerPath:base+'worker.min.js',
-      corePath:base+'tesseract-core-simd-lstm.wasm.js',
-      langPath:base+'lang',
-      logger:m=>{ if(ocrLog)ocrLog(m); }
+    ocrWorkerPromise=loadOcrRuntime().then(T=>{
+      const base=new URL('./vendor/tesseract/',location.href).href;
+      return T.createWorker('eng',1,{
+        workerPath:base+'worker.min.js',
+        corePath:base+'tesseract-core-simd-lstm.wasm.js',
+        langPath:base+'lang',
+        logger:m=>{ if(ocrLog)ocrLog(m); }
+      });
     }).then(async worker=>{
+      const T=window.Tesseract;
       await worker.setParameters({
-        tessedit_pageseg_mode:Tesseract.PSM.SPARSE_TEXT,
+        tessedit_pageseg_mode:T.PSM.SPARSE_TEXT,
         tessedit_char_whitelist:'0123456789.,',
         preserve_interword_spaces:'1',
         user_defined_dpi:'300'
@@ -3761,13 +3827,13 @@ if (typeof window !== 'undefined') window.Core = Core;
   function exportSVG() {
     const e = exportBox(); if (!e) return;
     const svgText = `<svg xmlns="http://www.w3.org/2000/svg" width="${e.w}" height="${e.h}" viewBox="${e.box.x} ${e.box.y} ${e.box.w} ${e.box.h}">` +
-      sceneMarkup(e.z, e.box, e.z, { noSel: true }) + `</svg>`;
+      sceneMarkup(e.z, e.box, e.z, { noSel: true, embedImage: true }) + `</svg>`;
     download('平面分析.svg', svgText, 'image/svg+xml');
   }
   function exportPNG() {
     const e = exportBox(); if (!e) return;
     const svgText = `<svg xmlns="http://www.w3.org/2000/svg" width="${e.w}" height="${e.h}" viewBox="${e.box.x} ${e.box.y} ${e.box.w} ${e.box.h}">` +
-      sceneMarkup(e.z, e.box, e.z, { noSel: true }) + `</svg>`;
+      sceneMarkup(e.z, e.box, e.z, { noSel: true, embedImage: true }) + `</svg>`;
     const img = new Image();
     img.onload = () => {
       const cv = document.createElement('canvas');
