@@ -42,6 +42,10 @@ input[type=range]{width:120px;vertical-align:middle}
 #bar .grp{display:inline-flex;align-items:center;gap:6px;padding-right:10px;margin-right:2px;border-right:1px solid var(--line)}
 #bar .grp:last-child{border-right:0}
 #bar label{color:var(--sub);font-size:12px}
+#bar .recognition{width:100%;line-height:1.65;padding:8px 11px;border-radius:8px;background:#f1f8f6;color:#285e54;border:1px solid #dceae5}
+#bar .recognition.busy{background:#f0f5ff;color:#315998;border-color:#d5e1f5}
+#bar .recognition.ok{background:#eaf7ef;color:#126049;border-color:#c4e7d3}
+#bar .recognition.fail{background:#fff5e6;color:#8a4c05;border-color:#f4d9af}
 
 main{flex:1;display:flex;min-height:0}
 #stage{flex:1;position:relative;background:#eef0f3;overflow:hidden}
@@ -257,6 +261,8 @@ body:not([data-phase="4"]) .demoActions{display:none}
 
 <input type="file" id="fileImg" accept="image/*" hidden>
 <input type="file" id="fileJson" accept=".json,application/json" hidden>
+
+<script src="vendor/tesseract/tesseract.min.js"></script>
 
 <!-- ============ 纯逻辑内核：几何 / 面积 / 规则（不依赖浏览器，可单独测试） ============ -->
 <script id="core">
@@ -612,7 +618,38 @@ const Core = (() => {
       }
       return out;
     };
-    return { bg, H: merge(hRuns), V: merge(vRuns) };
+    // 细尺寸界线/墙线被横线或文字打断后，会变成只在同一列（行）上相距几像素的几段。
+    // 把这种共线短缺口接起来，后面才能用两条界线夹出的完整距离算比例。
+    const bridge = (segs, maxGap) => {
+      const out = [];
+      for (const seg of segs.slice()) {
+        let hit = null;
+        for (let i = out.length - 1; i >= 0; i--) {
+          const m = out[i];
+          if (m[0] < seg[0] - 3.5) break;
+          if (Math.abs(m[0] - seg[0]) <= 3.5 && seg[1] <= m[2] + maxGap && seg[2] >= m[1] - maxGap) { hit = m; break; }
+        }
+        if (hit) {
+          hit[0] = (hit[0] + seg[0]) / 2;
+          hit[1] = Math.min(hit[1], seg[1]);
+          hit[2] = Math.max(hit[2], seg[2]);
+        } else out.push(seg.slice());
+      }
+      return out;
+    };
+    const maxGap = Math.max(6, Math.round(minLen * 0.22));
+    return { bg, H: bridge(merge(hRuns), maxGap), V: bridge(merge(vRuns), maxGap) };
+  }
+
+  // 尺寸数字通常放在两条尺寸界线之间：横向数字看左右两条竖线，竖向数字看上下两条横线。
+  // 只接受完整的整数毫米值；面积里常见的 36.50、36.5㎡ 不能误当成 3650mm 尺寸。
+  function parseDimLabel(text) {
+    let t = String(text || '').trim().replace(/\s+/g, '');
+    t = t.replace(/(?:mm|毫米)$/i, '').replace(/^[~≈=]+/, '').replace(/[。．.,，;；:：]+$/, '');
+    if (/^\d{1,3}([,，]\d{3})+$/.test(t)) t = t.replace(/[,，]/g, '');
+    else if (!/^\d{3,5}$/.test(t)) return null;
+    const val = +t;
+    return val >= 200 && val <= 60000 ? val : null;
   }
 
   // 每个尺寸数字，配它上下（或左右）最近的两条线 → 值 / 线距 = 比例
@@ -621,28 +658,30 @@ const Core = (() => {
     const Vl = lines.V.map(l => ({ x: l[0] / k, y0: l[1] / k, y1: l[2] / k }));
     const cands = [];
     for (const b of boxes) {
-      const t = String(b.text || '').replace(/[\s.,，]/g, '');
-      const m = t.match(/^(\d{3,5})$/);
-      if (!m) continue;
-      const val = +m[1];
-      if (val < 200 || val > 60000) continue;
+      const val = parseDimLabel(b.text);
+      if (val === null) continue;
+      const bw = +b.w || 0, bh = +b.h || 0;
+      if (!(bw > 0 && bh > 0)) continue;
+      const bx = +b.x, by = +b.y;
       const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
-      const nearX = l => l.x0 <= cx + 16 && l.x1 >= cx - 16;
-      const nearY = l => l.y0 <= cy + 16 && l.y1 >= cy - 16;
+      const conf = Number.isFinite(+b.conf) ? +b.conf : null;
+      const touch = Math.max(1, Math.min(3, Math.min(bw, bh) * 0.08));
+      const nearX = l => l.x0 <= cx + Math.max(6, bh * 0.55) && l.x1 >= cx - Math.max(6, bh * 0.55);
+      const nearY = l => l.y0 <= cy + Math.max(14, bh * 0.95) && l.y1 >= cy - Math.max(14, bh * 0.95);
       let A = null, B = null;
       for (const l of Hl) {
-        if (!nearX(l)) continue;
-        if (l.y < cy - 2) { if (!A || l.y > A.y) A = l; }
-        else if (l.y > cy + 2) { if (!B || l.y < B.y) B = l; }
+        if (!nearX(l) || (l.y >= by - touch && l.y <= by + bh + touch)) continue;
+        if (l.y < by) { if (!A || l.y > A.y) A = l; }
+        else if (l.y > by + bh) { if (!B || l.y < B.y) B = l; }
       }
-      if (A && B) { const gap = B.y - A.y; if (gap >= 10 && gap <= 2500) cands.push({ val, gap, scale: val / gap, axis: 'h', text: b.text }); }
+      if (A && B) { const gap = B.y - A.y; if (gap >= 10 && gap <= 2500) cands.push({ val, gap, scale: val / gap, axis: 'h', text: b.text, conf }); }
       let L = null, R = null;
       for (const l of Vl) {
-        if (!nearY(l)) continue;
-        if (l.x < cx - 2) { if (!L || l.x > L.x) L = l; }
-        else if (l.x > cx + 2) { if (!R || l.x < R.x) R = l; }
+        if (!nearY(l) || (l.x >= bx - touch && l.x <= bx + bw + touch)) continue;
+        if (l.x < bx) { if (!L || l.x > L.x) L = l; }
+        else if (l.x > bx + bw) { if (!R || l.x < R.x) R = l; }
       }
-      if (L && R) { const gap = R.x - L.x; if (gap >= 10 && gap <= 2500) cands.push({ val, gap, scale: val / gap, axis: 'v', text: b.text }); }
+      if (L && R) { const gap = R.x - L.x; if (gap >= 10 && gap <= 2500) cands.push({ val, gap, scale: val / gap, axis: 'v', text: b.text, conf }); }
     }
     return cands;
   }
@@ -658,7 +697,14 @@ const Core = (() => {
     }
     const cluster = cands.filter(d => Math.abs(d.scale - best.scale) <= best.scale * 0.06);
     const scales = cluster.map(d => d.scale).sort((a, b) => a - b);
-    return { scale: scales[Math.floor(scales.length / 2)], votes: cluster.length, total: cands.length, cluster };
+    const median = scales[Math.floor(scales.length / 2)];
+    let num = 0, den = 0;
+    for (const c of cluster) {
+      const w = Math.max(0.1, (c.conf !== null && c.conf !== '' && Number.isFinite(+c.conf) ? +c.conf : 80) / 100);
+      num += w * c.val * c.gap; den += w * c.gap * c.gap;
+    }
+    const refined = den > 0 ? Math.max(scales[0], Math.min(scales[scales.length - 1], num / den)) : median;
+    return { scale: median, refined, votes: cluster.length, total: cands.length, cluster };
   }
 
   // 图纸在图片里的范围（只用够长的线，排除文字）
@@ -974,7 +1020,7 @@ const Core = (() => {
     return {box:[x[0],y[0],x[1],y[1]],hits:snapped.filter(Boolean).length,snapped};
   }
   return { doorCandidates, obstacleCandidates, wallContour, wallBox, key, cellSet, components, unitEdges, outlineLoops, loopsToPath, areaSqm, bboxOf, rectCells, rotateCells, lineCells, nearestEdge, expandEdge, insideCellsOfEdge, canPlace, validate, narrowCells,
-    pointInPoly, polygonToCells, polygonArea, orthoPoint, snapPoint, closeOrtho, occupancy, detectLinesFromGray, matchScaleFromLines, pickScale, planBBoxFromLines };
+    pointInPoly, polygonToCells, polygonArea, orthoPoint, snapPoint, closeOrtho, occupancy, detectLinesFromGray, parseDimLabel, matchScaleFromLines, pickScale, planBBoxFromLines };
 })();
 if (typeof window !== 'undefined') window.Core = Core;
 </script>
@@ -1025,8 +1071,8 @@ if (typeof window !== 'undefined') window.Core = Core;
   ];
 
   const HINTS = {
-    1: '导入底图后，用直尺标定已知长度。',
-    2: '导入底图后，用直尺标定已知长度。',
+    1: '导入底图后会自动识别图上的尺寸并缩放到正确大小；标注不清时可在下一步用直尺校准。',
+    2: '底图已按识别到的尺寸自动缩放；如标注不清或有偏差，可用手动直尺校准。',
     3: '<b>第 3 步 圈场地</b> 用钢笔逐点描边，回到起点、双击或按 Enter 确认轮廓。',
     4: '<b>第 4 步 摆房间</b>：从右边把房间卡片拖进来，或直接按住鼠标涂。拖动已有的房间可以挪位置；挡住了入口会变红。',
     5: '<b>第 5 步 出图</b>：面积已经自动算好了。导出图片发给客户，或保存项目下次接着画。'
@@ -1107,6 +1153,7 @@ if (typeof window !== 'undefined') window.Core = Core;
   }
   function openPlan(row){
     if(!db)return alert("数据库尚未就绪");
+    cancelRecognition();
     const {model:m,...meta}=row;
     active=meta;model=Object.assign(newModel(),migrateModel(m));imgCache=model.img?.src||null;
     history=[];drag=stroke=panning=held=roomDrag=null;
@@ -1241,6 +1288,7 @@ if (typeof window !== 'undefined') window.Core = Core;
     if (history.length > 60) history.shift();
   }
   function undo() {
+    cancelRecognition();
     if ($('structureGuide').open) $('structureGuide').close();
     if (ui.entranceDraft) return toast('请先确认出入口，或放弃本次修改');
     if (ui.obstacleDraft) {
@@ -1552,6 +1600,7 @@ if (typeof window !== 'undefined') window.Core = Core;
 
   function renderBar() {
     const s = ui.step;
+    const busy = recognition?.target === model.img && recognition?.busy;
     let h = '';
     if (s === 1) {
       h += `<span class="grp"><button class="btn main" id="bImg">选择图片…</button></span>`;
@@ -1559,11 +1608,13 @@ if (typeof window !== 'undefined') window.Core = Core;
 
         h += opacityCtrl();
         h += filterCtrl();
+        h += `<span class="grp"><button class="btn" id="bRecognize" ${busy?'disabled':''}>${busy?'尺寸识别中…':'重新识别尺寸'}</button></span>`;
         h += `<span class="grp"><button class="btn ghost" id="bImgDel">去掉底图</button></span>`;
       }
       h += `<span class="grp"><button class="btn" id="bFit">适应窗口</button></span>`;
     } else if (s === 2) {
-      h += `<span class="grp"><button class="btn ${ui.calib ? 'on' : 'main'}" id="bCal" ${model.img ? '' : 'disabled'}>直尺</button></span>`;
+      h += `<span class="grp"><button class="btn ${ui.calib ? 'on' : 'main'}" id="bCal" title="图纸尺寸标注不清时，在图上点选一条已知长度的线两端，再填写真实长度" ${model.img ? '' : 'disabled'}>手动直尺</button>
+        <button class="btn" id="bRecognize" ${!model.img || busy?'disabled':''}>${busy?'尺寸识别中…':'重新识别尺寸'}</button></span>`;
       h += `<span class="grp"><label for="bGrid">网格</label><input type="range" id="bGrid" min="300" max="4800" step="300" value="${model.grid}" style="width:160px"><b id="gridV">${model.grid} mm</b></span>`;
       h += `<span class="grp"><button class="btn" id="bFit">适应窗口</button></span>`;
     } else if (s === 3) {
@@ -1621,8 +1672,8 @@ if (typeof window !== 'undefined') window.Core = Core;
     }
     if(s<=3){
       const title=['','导入平面底图','核对真实尺寸',ui.obstacleDraft?'校对障碍物':ui.entranceDraft?'校对出入口':'标出场地轮廓'][s];
-      if(s===1)hint.textContent='选择 CAD 导出的 PNG 或 JPG 图片，下一步用直尺校准尺寸。';
-      if(s===2)hint.textContent=ui.calib?'沿一条已知尺寸线点击两个端点，再填入真实长度。':'用直尺核对一条已知长度。网格以 300 mm 为一档。';
+      if(s===1)hint.textContent=model.img?'底图已导入：会自动识别图上尺寸并缩放；标注不清时可在下一步用「手动直尺」校准。':'选择 CAD 导出的 PNG 或 JPG 图片；导入后会自动识别图上尺寸并缩放到正确大小。';
+      if(s===2)hint.textContent=ui.calib?'沿一条已知尺寸线点击两个端点，再填入真实长度。':busy?'正在自动识别图上的尺寸标注…':recognition?.target===model.img&&recognition.status==='fail'?'未能确认尺寸，已保留当前比例。请点「手动直尺」点选一条已知长度。':'底图已按识别到的尺寸自动缩放；如标注不清或有偏差，可用「手动直尺」校准。';
       $('panelTitle').textContent=title;
       if(s===2&&model.img)h+=scaleCtrl()+`<span>比例 1 像素 ≈ ${model.img.s.toFixed(2)} mm</span>`;
       if(!ui.obstacleDraft&&!ui.entranceDraft)h+=`<div class="actions">${s>1?'<button class="btn" id="prevGuide">上一步</button>':''}
@@ -1630,10 +1681,9 @@ if (typeof window !== 'undefined') window.Core = Core;
     }
     if(s>=4)$('panelTitle').textContent=s===4?'房间布置':'出图与保存';
     if(s<=2 && model.img && recognition?.target===model.img){
-      h+=`<div role="status" style="width:100%;line-height:1.65;color:#355951">${esc(recognition.message)}</div>`;
+      h+=`<div role="status" class="recognition ${esc(recognition.status||'info')}">${esc(recognition.message)}</div>`;
     }
     bar.innerHTML = h;
-    if($('bRecognize') && recognition?.target===model.img && recognition?.busy)$('bRecognize').disabled=true;
     bindBar();
   }
 
@@ -1649,11 +1699,12 @@ if (typeof window !== 'undefined') window.Core = Core;
     on('prevGuide',()=>setStep(ui.step-1));
     on('nextGuide',()=>{if(ui.step===3){if(wand.strokes.length)return toast('请先确认场地');editObstacles();if(model.img)scanObstacles();}else setStep(ui.step+1);});
     on('bImg', () => $('fileImg').click());
-    on('bImgDel', () => { snap(); model.img = null; save(); renderBar(); render(); });
+    on('bImgDel', () => { snap(); cancelRecognition(); model.img = null; save(); renderBar(); render(); });
+    on('bRecognize',()=>{ if(model.img&&!recognition?.busy)retryRecognition(); });
     on('bFit', () => { fit(); render(); });
     on('bCal', () => {
       if (ui.calib) { ui.calib = null; hint.innerHTML = HINTS[2]; }
-      else { ui.calib = { pts: [] }; hint.innerHTML = '<b>直尺已打开</b>：在图上点两个点（一条你已知长度的线的两端），然后填真实长度。按 Esc 取消。'; }
+      else { cancelRecognition(); ui.calib = { pts: [] }; hint.innerHTML = '<b>手动直尺已打开</b>：在图上点两个点（一条你已知长度的线的两端），然后填真实长度。按 Esc 取消。'; }
       renderBar(); render();
     });
     on('scanStructure',scanObstacles);
@@ -1719,12 +1770,12 @@ if (typeof window !== 'undefined') window.Core = Core;
       ui.step3Mode = b.dataset.s3; ui.pen = { pts: [], hover: null }; renderBar(); render();
     });
     // 底图大小：滑块拖动时不重画工具条，否则滑块会被重建
-    on('bSmaller', () => { snap(); scaleImageTo(model.img.s / 1.01); renderBar(); render(); });
-    on('bBigger', () => { snap(); scaleImageTo(model.img.s * 1.01); renderBar(); render(); });
+    on('bSmaller', () => { markManualScale(); snap(); scaleImageTo(model.img.s / 1.01); renderBar(); render(); });
+    on('bBigger', () => { markManualScale(); snap(); scaleImageTo(model.img.s * 1.01); renderBar(); render(); });
     const sl = $('bScale');
     if (sl) {
-      sl.onpointerdown = () => snap();
-      sl.oninput = () => { scaleImageTo(v2s(+sl.value)); render(); };
+      sl.onpointerdown = () => { markManualScale(); snap(); };
+      sl.oninput = () => { markManualScale(); scaleImageTo(v2s(+sl.value)); render(); };
       sl.onchange = () => {save(); renderBar();};
     }
   }
@@ -3337,15 +3388,25 @@ if (typeof window !== 'undefined') window.Core = Core;
       if (!d) { renderBar(); render(); return; }
       snap();
       scaleImageTo(model.img.s * (L / d), a[0], a[1]);   // 以第一个点为基准，图从这里放大缩小
-      refresh(); toast('对齐好了：1 像素 = ' + model.img.s.toFixed(2) + ' mm');
+      recognition={target:model.img,status:'ok',busy:false,message:`已用直尺手动校准：${Math.round(d)} 像素对应 ${L} mm，1 像素 ≈ ${model.img.s.toFixed(2)} mm。`};
+      refresh(); toast('已用直尺手动校准：1 像素 ≈ ' + model.img.s.toFixed(2) + ' mm');
     };
   }
 
   // ---------- 智能识别：自动读尺寸 / 判断黑底 CAD ----------
-  let recognition=null;
-  function recognitionStatus(target,message,busy=false){
-    recognition={target,message,busy};
-    if(ui.step<=2)renderBar();
+  let recognition=null, recognizeSeq=0, ocrWorkerPromise=null, ocrLog=null, ocrPass=0;
+
+  function cancelRecognition() {
+    recognizeSeq++; recognition=null; ocrLog=null;
+  }
+
+  // 用户拖了底图大小滑块或按了加减，就放弃还在跑的自动识别，避免稍后被覆盖。
+  function markManualScale() {
+    if (!model.img) return;
+    if (recognition?.busy) { recognizeSeq++; ocrLog=null; }
+    if (recognition?.target !== model.img || recognition?.status !== 'manual') {
+      recognition={target:model.img,status:'manual',busy:false,message:'已手动调整底图大小；可点「重新识别尺寸」恢复自动识别。'};
+    }
   }
 
   function imageGray(img) {
@@ -3364,21 +3425,202 @@ if (typeof window !== 'undefined') window.Core = Core;
     return { w, h, k, gray, darkRatio: dark / (w * h) };
   }
 
-  async function autoRecognize(img, file) {
-    if (!model.img) return;
-    const target=model.img;
-    const oldScale=target.s;
-    const job=recognition;
-    const px = imageGray(img);
-    const notes = [];
-    // 1) 黑底 CAD 截图 → 自动 黑白 + 反色
-    if (px.darkRatio > 0.35 && (!model.img.gray || !model.img.invert)) {
-      snap();
-      model.img.gray = true; model.img.invert = true;
-      notes.push('黑底图纸 → 已自动黑白+反色');
-      renderBar(); render();
+  // OCR 输入：放大到最长边约 2000px，统一成浅底深字，保留抗锯齿边缘。
+  // 坐标同时记录缩放系数，识别框再换算回原始图片像素给几何匹配器。
+  function makeOcrCanvas(img) {
+    const sw=img.naturalWidth||img.width, sh=img.naturalHeight||img.height;
+    const scale=Math.min(3, 2000/Math.max(sw,sh));
+    const w=Math.max(1,Math.round(sw*scale)), h=Math.max(1,Math.round(sh*scale));
+    const cv=document.createElement('canvas'); cv.width=w; cv.height=h;
+    const ctx=cv.getContext('2d',{willReadFrequently:true});
+    ctx.fillStyle='#fff'; ctx.fillRect(0,0,w,h);
+    ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality='high';
+    ctx.drawImage(img,0,0,w,h);
+    const frame=ctx.getImageData(0,0,w,h), d=frame.data;
+    const samples=[]; let step=Math.max(1,Math.floor(w*h/6000));
+    for(let i=0;i<w*h;i+=step){const p=i*4;samples.push(0.299*d[p]+0.587*d[p+1]+0.114*d[p+2]);}
+    samples.sort((a,b)=>a-b);
+    const bg=samples[samples.length>>1]||255, invert=bg<120;
+    const white=invert?255-bg:bg, black=Math.max(0,white-185), range=Math.max(1,white-black);
+    for(let i=0;i<d.length;i+=4){
+      let g=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];
+      if(invert)g=255-g;
+      g=Math.max(0,Math.min(255,(g-black)/range*255));
+      d[i]=d[i+1]=d[i+2]=g; d[i+3]=255;
     }
-    recognitionStatus(target,'网页版请在第 2 步用直尺标定一条已知长度。');
+    ctx.putImageData(frame,0,0);
+    return {canvas:cv,width:w,height:h,sx:w/sw,sy:h/sh,mode:invert?'黑底转白底':'正常'};
+  }
+
+  function rotateOcrCanvas(base,dir) {
+    const cv=document.createElement('canvas'); cv.width=base.height; cv.height=base.width;
+    const ctx=cv.getContext('2d');
+    ctx.fillStyle='#fff'; ctx.fillRect(0,0,cv.width,cv.height);
+    if(dir==='cw'){ ctx.translate(base.height,0); ctx.rotate(Math.PI/2); }
+    else { ctx.translate(0,base.width); ctx.rotate(-Math.PI/2); }
+    ctx.drawImage(base.canvas,0,0);
+    return cv;
+  }
+
+  function ocrWordsFrom(data) {
+    const out=[];
+    for(const block of data.blocks||[]) for(const para of block.paragraphs||[]) for(const line of para.lines||[]) for(const word of line.words||[]) out.push(word);
+    return out;
+  }
+
+  function ocrBoxesFrom(data,dir,base) {
+    const out=[];
+    for(const word of ocrWordsFrom(data)){
+      const b=word.bbox, text=String(word.text||'').trim();
+      if(!b||!text)continue;
+      let rx0=b.x0, rx1=b.x1, ry0=b.y0, ry1=b.y1;
+      let x0,x1,y0,y1;
+      if(dir==='up'){ x0=rx0; x1=rx1; y0=ry0; y1=ry1; }
+      else if(dir==='cw'){ x0=ry0; x1=ry1; y0=base.height-rx1; y1=base.height-rx0; }
+      else { x0=base.width-ry1; x1=base.width-ry0; y0=rx0; y1=rx1; }
+      x0=Math.max(0,Math.min(base.width,x0)); x1=Math.max(0,Math.min(base.width,x1));
+      y0=Math.max(0,Math.min(base.height,y0)); y1=Math.max(0,Math.min(base.height,y1));
+      if(!(x1>x0&&y1>y0))continue;
+      out.push({x:x0/base.sx,y:y0/base.sy,w:(x1-x0)/base.sx,h:(y1-y0)/base.sy,
+        text,conf:Math.max(0,Math.min(100,Number(word.confidence)||0)),orientation:dir});
+    }
+    return out;
+  }
+
+  // 三个方向可能都识别到同一处文字；按识别框的覆盖比例去重，只保留置信度高的那个。
+  function mergeOcrBoxes(oldBoxes,newBoxes) {
+    const all=oldBoxes.concat(newBoxes).sort((a,b)=>b.conf-a.conf), out=[];
+    for(const b of all){
+      const area=b.w*b.h;
+      const duplicate=out.some(o=>{
+        const ix=Math.min(b.x+b.w,o.x+o.w)-Math.max(b.x,o.x);
+        const iy=Math.min(b.y+b.h,o.y+o.h)-Math.max(b.y,o.y);
+        return ix>0&&iy>0&&ix*iy/Math.min(area,o.w*o.h)>0.55;
+      });
+      if(!duplicate)out.push(b);
+    }
+    return out;
+  }
+
+  function getOcrWorker(){
+    if(ocrWorkerPromise)return ocrWorkerPromise;
+    if(!window.Tesseract)return Promise.reject(new Error('OCR runtime unavailable'));
+    const base=new URL('./vendor/tesseract/',location.href).href;
+    ocrWorkerPromise=Tesseract.createWorker('eng',1,{
+      workerPath:base+'worker.min.js',
+      corePath:base+'tesseract-core-simd-lstm.wasm.js',
+      langPath:base+'lang',
+      logger:m=>{ if(ocrLog)ocrLog(m); }
+    }).then(async worker=>{
+      await worker.setParameters({
+        tessedit_pageseg_mode:Tesseract.PSM.SPARSE_TEXT,
+        tessedit_char_whitelist:'0123456789.,',
+        preserve_interword_spaces:'1',
+        user_defined_dpi:'300'
+      });
+      return worker;
+    }).catch(err=>{ ocrWorkerPromise=null; throw err; });
+    return ocrWorkerPromise;
+  }
+
+  function acceptAutoScale(pick){
+    if(!pick||!pick.cluster||!pick.cluster.length)return false;
+    const conf=pick.cluster.reduce((sum,c)=>sum+(c.conf!==null&&c.conf!==''&&Number.isFinite(+c.conf)?+c.conf:80),0)/pick.cluster.length;
+    if(pick.votes>=2)return conf>=55;
+    // 整张图只读到一条特别清晰的尺寸时可以自动对齐；有多个互相矛盾的候选时交给手动直尺。
+    return pick.votes===1&&conf>=85&&pick.total<=2;
+  }
+
+  async function autoRecognize(img) {
+    const target=model.img;
+    if(!target)return;
+    const token=++recognizeSeq;
+    const notes=[];
+    const show=(message,busy,status)=>{
+      if(token!==recognizeSeq||model.img!==target)return;
+      recognition={target,message,busy,status};
+      if(ui.step<=2)renderBar();
+    };
+    show('正在准备自动识别图上的尺寸标注…',true,'busy');
+    let finished=false;
+    try {
+      const px=imageGray(img);
+      if(token!==recognizeSeq||model.img!==target)return;
+      // 黑底 CAD 截图 → 显示和 OCR 都按白底黑字处理。
+      if(px.darkRatio>0.35&&(!target.gray||!target.invert)){
+        target.gray=true; target.invert=true; notes.push('黑底图纸已自动转白底');
+        render();
+      }
+      const lines=C.detectLinesFromGray(px.gray,px.w,px.h);
+      const base=makeOcrCanvas(img);
+      if(base.mode==='黑底转白底'&&notes.length===0)notes.push('黑底图纸已自动转白底');
+      ocrPass=1;
+      ocrLog=m=>{
+        if(token!==recognizeSeq||model.img!==target)return;
+        const labels={'loading tesseract core':'正在加载本地文字识别引擎…','initializing tesseract':'正在启动文字识别引擎…','loading language traineddata':'正在加载尺寸识别模型…','initializing api':'正在准备文字识别…'};
+        if(labels[m.status])show(labels[m.status],true,'busy');
+        else if(m.status==='recognizing text'){
+          const pct=Math.round((m.progress||0)*100);
+          show(`正在识别图上尺寸（第 ${ocrPass}/3 轮${pct>0?' · '+pct+'%':''}）…`,true,'busy');
+        }
+      };
+      const worker=await getOcrWorker();
+      if(token!==recognizeSeq||model.img!==target)return;
+      let boxes=[];
+      for(const [i,dir] of ['up','cw','ccw'].entries()){
+        if(token!==recognizeSeq||model.img!==target)return;
+        ocrPass=i+1;
+        show(`正在识别图上尺寸（第 ${i+1}/3 轮）…`,true,'busy');
+        const input=dir==='up'?base.canvas:rotateOcrCanvas(base,dir);
+        const result=await worker.recognize(input,{},{blocks:true,text:true});
+        if(token!==recognizeSeq||model.img!==target)return;
+        boxes=mergeOcrBoxes(boxes,ocrBoxesFrom(result.data,dir,base));
+      }
+      const validBoxes=boxes.filter(b=>b.conf>=30&&C.parseDimLabel(b.text)!==null);
+      const cands=C.matchScaleFromLines(validBoxes,lines,px.k);
+      const pick=C.pickScale(cands);
+      if(!acceptAutoScale(pick)){
+        finished=true;
+        recognition={target,status:'fail',busy:false,message:cands.length
+          ? `发现了尺寸数字，但标注不够清晰或比例不一致（${cands.length} 个候选，未能确认统一比例），已保留当前比例。请用「手动直尺」点选一条已知长度校准。`
+          : '没有找到足够清晰的尺寸标注，已保留当前比例。请用「手动直尺」点选一条已知长度校准，或换一张更清晰的底图后重试。'};
+        renderBar(); render(); save();
+        return;
+      }
+      const newS=pick.refined||pick.scale;
+      if(!(newS>=S_MIN&&newS<=S_MAX)){
+        finished=true;
+        recognition={target,status:'fail',busy:false,message:'识别出的比例超出可调范围，已保留当前比例。请用「手动直尺」校准。'};
+        renderBar(); render(); return;
+      }
+      snap();
+      const cx=target.ox+target.w*target.s/2, cy=target.oy+target.h*target.s/2;
+      scaleImageTo(newS,cx,cy);
+      fit();
+      const values=Array.from(new Set(pick.cluster.map(c=>c.val))).sort((a,b)=>b-a);
+      const sample=values.slice(0,4).join(' / ')+(values.length>4?' 等':'');
+      recognition={target,status:'ok',busy:false,message:`已自动识别并对齐：${pick.votes} 处尺寸相互吻合（${sample} mm），1 像素 ≈ ${newS.toFixed(2)} mm。${notes.length?notes.join('；')+'。':''}`};
+      finished=true;
+      refresh();
+      toast(`已自动识别尺寸并缩放：1 像素 ≈ ${newS.toFixed(2)} mm`);
+    } catch(err) {
+      if(token!==recognizeSeq||model.img!==target)return;
+      console.warn('自动尺寸识别失败',err);
+      finished=true;
+      recognition={target,status:'fail',busy:false,message:'本地文字识别没有完成，底图比例未改动。请用「手动直尺」校准，或稍后点「重新识别尺寸」。'};
+      renderBar(); render();
+    } finally {
+      if(finished&&token===recognizeSeq)ocrLog=null;
+    }
+  }
+
+  function retryRecognition(){
+    const target=model.img;
+    if(!target||recognition?.busy)return;
+    const img=new Image();
+    img.onload=()=>{ if(model.img===target)autoRecognize(img); };
+    img.onerror=()=>toast('底图读取失败，请重新选择图片');
+    img.src=target.src;
   }
 
   // ---------- 文件 ----------
