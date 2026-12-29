@@ -978,18 +978,26 @@ const Core = (() => {
   // 只接受完整的整数毫米值；面积里常见的 36.50、36.5㎡ 不能误当成 3650mm 尺寸。
   function parseDimLabel(text) {
     let t = String(text || '').trim().replace(/\s+/g, '');
-    t = t.replace(/(?:mm|毫米)$/i, '').replace(/^[~≈=]+/, '').replace(/[。．.,，;；:：]+$/, '');
-    if (/^\d{1,3}([,，]\d{3})+$/.test(t)) t = t.replace(/[,，]/g, '');
+    t = t.replace(/^[~≈=]+/, '').replace(/[。．.,，;；:：]+$/, '').replace(/(?:mm|毫米)$/i, '').replace(/[。．.,，;；:：]+$/, '');
+    // 图纸尺寸默认按毫米整数解读。兼容 OCR 把千分位逗号读成点号，以及 CAD 标注的 4200.0 写法。
+    if (/^\d{1,3}(?:[,，.]\d{3})+$/.test(t)) t = t.replace(/[,，.]/g, '');
+    else if (/^\d{3,5}[.．]0+$/.test(t)) t = t.replace(/[.．]0+$/, '');
     else if (!/^\d{3,5}$/.test(t)) return null;
     const val = +t;
     return val >= 200 && val <= 60000 ? val : null;
   }
 
-  // 每个尺寸数字，配它上下（或左右）最近的两条线 → 值 / 线距 = 比例
+  // 每个尺寸数字，按文字朝向配它左右（横排）或上下（竖排）最近的两条尺寸界线 → 值 / 线距 = 比例。
+  // 不能对横排数字去配上下两条平行线：那往往量到的是尺寸线间距，会得到“多个数字一致、但比例差很多”的结果。
   function matchScaleFromLines(boxes, lines, k) {
     const Hl = lines.H.map(l => ({ y: l[0] / k, x0: l[1] / k, x1: l[2] / k }));
     const Vl = lines.V.map(l => ({ x: l[0] / k, y0: l[1] / k, y1: l[2] / k }));
     const cands = [];
+    const push = (b, val, gap, axis) => {
+      if (!(gap >= 10 && gap <= 2500)) return;
+      const conf = Number.isFinite(+b.conf) ? +b.conf : null;
+      cands.push({ val, gap, scale: val / gap, axis, text: b.text, conf, orientation: b.orientation || 'up' });
+    };
     for (const b of boxes) {
       const val = parseDimLabel(b.text);
       if (val === null) continue;
@@ -997,38 +1005,60 @@ const Core = (() => {
       if (!(bw > 0 && bh > 0)) continue;
       const bx = +b.x, by = +b.y;
       const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
-      const conf = Number.isFinite(+b.conf) ? +b.conf : null;
       const touch = Math.max(1, Math.min(3, Math.min(bw, bh) * 0.08));
-      const nearX = l => l.x0 <= cx + Math.max(6, bh * 0.55) && l.x1 >= cx - Math.max(6, bh * 0.55);
-      const nearY = l => l.y0 <= cy + Math.max(14, bh * 0.95) && l.y1 >= cy - Math.max(14, bh * 0.95);
-      let A = null, B = null;
-      for (const l of Hl) {
-        if (!nearX(l) || (l.y >= by - touch && l.y <= by + bh + touch)) continue;
-        if (l.y < by) { if (!A || l.y > A.y) A = l; }
-        else if (l.y > by + bh) { if (!B || l.y < B.y) B = l; }
+      const vertical = b.orientation === 'cw' || b.orientation === 'ccw';
+      // 真实尺寸标注要满足：数字旁有平行的尺寸线，且两侧尺寸界线都能够到这条尺寸线。
+      // 房间编号、面积数字没有这种结构，不能参与投票。
+      const dimLineH = l => Math.abs(l.y - cy) <= Math.max(30, bh * 2.4) && l.x0 <= cx + bw * 1.8 && l.x1 >= cx - bw * 1.8 && (l.x1 - l.x0) >= Math.max(bw * 0.8, 12);
+      const dimLineV = l => Math.abs(l.x - cx) <= Math.max(24, bw * 2.4) && l.y0 <= cy + bh * 1.8 && l.y1 >= cy - bh * 1.8 && (l.y1 - l.y0) >= Math.max(bh * 0.8, 12);
+      if (!vertical) {
+        // 横排尺寸：左右两条竖向尺寸界线。界线通常从尺寸线往文字方向外再延伸一小段，不必穿过文字。
+        const reachY = Math.max(30, bh * 2.5, bw * 0.45);
+        const nearY = l => l.y0 <= by + bh + reachY && l.y1 >= by - reachY;
+        let L = null, R = null;
+        for (const l of Vl) {
+          if (!nearY(l) || (l.x >= bx - touch && l.x <= bx + bw + touch)) continue;
+          if (l.x < bx) { if (!L || l.x > L.x) L = l; }
+          else if (l.x > bx + bw) { if (!R || l.x < R.x) R = l; }
+        }
+        if (L && R) {
+          const gap = R.x - L.x, tol = Math.max(8, bh * 0.9);
+          const linked = Hl.some(d => dimLineH(d) && L.y0 <= d.y + tol && L.y1 >= d.y - tol && R.y0 <= d.y + tol && R.y1 >= d.y - tol);
+          if (linked && gap >= bw * 0.7) push(b, val, gap, 'v');
+        }
+      } else {
+        // 竖排尺寸：上下两条横向尺寸界线；界线末端可以停在文字外侧一小段。
+        const reachX = Math.max(24, bh * 0.7, bw * 2.2);
+        const nearX = l => l.x0 <= bx + bw + reachX && l.x1 >= bx - reachX;
+        let A = null, B = null;
+        for (const l of Hl) {
+          if (!nearX(l) || (l.y >= by - touch && l.y <= by + bh + touch)) continue;
+          if (l.y < by) { if (!A || l.y > A.y) A = l; }
+          else if (l.y > by + bh) { if (!B || l.y < B.y) B = l; }
+        }
+        if (A && B) {
+          const gap = B.y - A.y, tol = Math.max(8, bw * 0.9);
+          const linked = Vl.some(d => dimLineV(d) && A.x0 <= d.x + tol && A.x1 >= d.x - tol && B.x0 <= d.x + tol && B.x1 >= d.x - tol);
+          if (linked && gap >= bh * 0.7) push(b, val, gap, 'h');
+        }
       }
-      if (A && B) { const gap = B.y - A.y; if (gap >= 10 && gap <= 2500) cands.push({ val, gap, scale: val / gap, axis: 'h', text: b.text, conf }); }
-      let L = null, R = null;
-      for (const l of Vl) {
-        if (!nearY(l) || (l.x >= bx - touch && l.x <= bx + bw + touch)) continue;
-        if (l.x < bx) { if (!L || l.x > L.x) L = l; }
-        else if (l.x > bx + bw) { if (!R || l.x < R.x) R = l; }
-      }
-      if (L && R) { const gap = R.x - L.x; if (gap >= 10 && gap <= 2500) cands.push({ val, gap, scale: val / gap, axis: 'v', text: b.text, conf }); }
     }
     return cands;
   }
 
-  // 投票：取最一致的那一簇（±6%），中位数作为最终比例
+  // 投票：取最一致的那一簇（±4%），中位数作为最终比例；同时记录第二簇的支持数，避免把矛盾的比例硬当成成功。
   function pickScale(cands) {
     if (!cands || !cands.length) return null;
     let best = null, bestN = 0;
     for (const c of cands) {
       let n = 0;
-      for (const d of cands) if (Math.abs(d.scale - c.scale) <= c.scale * 0.06) n++;
+      for (const d of cands) if (Math.abs(d.scale - c.scale) <= c.scale * 0.04) n++;
       if (n > bestN || (n === bestN && c.gap > (best ? best.gap : 0))) { bestN = n; best = c; }
     }
-    const cluster = cands.filter(d => Math.abs(d.scale - best.scale) <= best.scale * 0.06);
+    const raw = cands.filter(d => Math.abs(d.scale - best.scale) <= best.scale * 0.04);
+    const rawMedian = raw.map(d => d.scale).sort((a, b) => a - b)[Math.floor(raw.length / 2)];
+    const cluster = raw.filter(d => Math.abs(d.scale - rawMedian) <= rawMedian * 0.025);
+    if (!cluster.length) return null;
     const scales = cluster.map(d => d.scale).sort((a, b) => a - b);
     const median = scales[Math.floor(scales.length / 2)];
     let num = 0, den = 0;
@@ -1037,7 +1067,14 @@ const Core = (() => {
       num += w * c.val * c.gap; den += w * c.gap * c.gap;
     }
     const refined = den > 0 ? Math.max(scales[0], Math.min(scales[scales.length - 1], num / den)) : median;
-    return { scale: median, refined, votes: cluster.length, total: cands.length, cluster };
+    let altVotes = 0;
+    for (const c of cands) {
+      if (raw.includes(c)) continue;
+      let n = 0;
+      for (const d of cands) if (Math.abs(d.scale - c.scale) <= c.scale * 0.04) n++;
+      altVotes = Math.max(altVotes, n);
+    }
+    return { scale: median, refined, votes: cluster.length, total: cands.length, cluster, altVotes, spread: (scales[scales.length - 1] - scales[0]) / median };
   }
 
   // 图纸在图片里的范围（只用够长的线，排除文字）
@@ -1405,7 +1442,7 @@ if (typeof window !== 'undefined') window.Core = Core;
   ];
 
   const HINTS = {
-    1: '<b>第 1 步 底图尺寸</b>：选择 CAD 导出的 PNG / JPG 底图，导入后会自动检查图纸方向并识别图上尺寸、缩放到正确大小。标注不清时可用「手动直尺」校准，或用底图大小滑块微调；网格只作尺寸参考。',
+    1: '<b>第 1 步 底图尺寸</b>：选择 CAD 导出的 PNG / JPG 底图，图纸尺寸默认按毫米（mm）整数解读；导入后会自动检查图纸方向并识别图上尺寸、缩放到正确大小。标注不清时可用「手动直尺」校准，或用底图大小滑块微调；网格只作尺寸参考。',
     2: '<b>第 2 步 圈场地</b>：可用「粗笔圈选」或「钢笔画场地」圈出轮廓。钢笔画场不吸附网格线，正交也仅保持水平 / 垂直。回到起点、双击或按 Enter 确认轮廓。',
     3: '<b>第 3 步 补充信息</b>（可选）：校对障碍物与柱子、核对出入口。选择上方工具后按提示操作；完成后点「去摆房间」或手动选择第 4 步。',
     4: '<b>第 4 步 摆房间</b>：从右侧产品库拿起房间，在场地内点一下或拖动摆放，松开就自动安装；产品清单右边一列可直接点某间房单独摆放。也可以点「＋ 创建房间」在画布上框选任意房间。选中房间后拖动即可移动，自由房间可拖动边角手柄拉伸、双击改名、右键打开属性面板设置长宽、颜色和出入口位置。入口和出口箭头始终保留，贴边重合时沿边线错开显示。摆放后点击入口 / 出口标签，可按房间属性中添加已配置连接的房间（公共区除外）。需要绕行的连接会询问是否建立走廊，建立后会成为可像房间一样编辑的走廊。选中房间点「成组」再点选其他房间后点「完成成组」，拖动任意成员即可整体移动，点「解组」还原。方案栏可点「拷贝方案」复制当前布局并继续编辑，切换标签互不影响。空白处右键可量尺寸、量面积、创建房间或文字标注。',
@@ -6872,10 +6909,16 @@ grant select on public.fp_projects to anon;`;
 
   function acceptAutoScale(pick){
     if(!pick||!pick.cluster||!pick.cluster.length)return false;
-    const conf=pick.cluster.reduce((sum,c)=>sum+(c.conf!==null&&c.conf!==''&&Number.isFinite(+c.conf)?+c.conf:80),0)/pick.cluster.length;
-    if(pick.votes>=2)return conf>=55;
-    // 整张图只读到一条特别清晰的尺寸时可以自动对齐；有多个互相矛盾的候选时交给手动直尺。
-    return pick.votes===1&&conf>=85&&pick.total<=2;
+    const cluster=pick.cluster,conf=cluster.reduce((sum,c)=>sum+(c.conf!==null&&c.conf!==''&&Number.isFinite(+c.conf)?+c.conf:80),0)/cluster.length;
+    if(cluster.length>=2){
+      if(conf<60)return false;
+      if((pick.spread||0)>0.035)return false;
+      // 两簇比例各有相近数量的标注支持时，宁可提示识别不清，也不自动套用错误比例。
+      if((pick.altVotes||0)>=cluster.length)return false;
+      return true;
+    }
+    // 整张图只读到一条特别清晰的尺寸时，仅在候选唯一、置信度高时才自动对齐。
+    return pick.votes===1&&conf>=90&&pick.total===1&&(pick.spread||0)<=0.02;
   }
 
   // ---------- 图纸方向倾斜检测 / 自动旋转 ----------
@@ -7037,7 +7080,8 @@ grant select on public.fp_projects to anon;`;
         target.gray=true; target.invert=true; notes.push('黑底图纸已自动转白底');
         render();
       }
-      const lines=C.detectLinesFromGray(px.gray,px.w,px.h);
+      // 尺寸界线常常比墙线短；用更短的线段门槛同时保留尺寸界线，比例配对后再由尺寸线证据筛选。
+      const lines=C.detectLinesFromGray(px.gray,px.w,px.h,Math.max(24,Math.round(Math.min(px.w,px.h)*0.032)));
       const base=makeOcrCanvas(img);
       if(base.mode==='黑底转白底'&&notes.length===0)notes.push('黑底图纸已自动转白底');
       ocrPass=1;
